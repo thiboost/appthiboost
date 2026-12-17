@@ -1,0 +1,6 @@
+{
+  "name": "Thiboost NP - SMM Panel #1 au Cameroun 🇨🇲",
+  "description": "Panneau SMM haut de gamme Thiboost NP, fièrement développé au Cameroun 🇨🇲. Applications mobiles Android (APK) et iPhone (iOS). Automatisation de vos abonnés, vues, likes et engagement pour TikTok, Facebook, Instagram, YouTube, Telegram, Snapchat, Threads et plateformes de streaming (Spotify, Twitch, Kick) avec paiements sécurisés Orange Money, MTN MoMo, Wave et Visa.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,186 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isSuperAdminEmail() {
+      return isAuthenticated() &&
+        'email' in request.auth.token &&
+        request.auth.token.email != null &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email.matches('(?i)^paulgoliath79@gmail\\.com$');
+    }
+
+    function isAdmin() {
+      return isSuperAdminEmail() ||
+        (isAuthenticated() &&
+         exists(/databases/$(database)/documents/admins/$(request.auth.uid))) ||
+        (isAuthenticated() &&
+         exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         'role' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+         (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin' ||
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'sub_admin'));
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && !(id in ['.', '..']);
+    }
+
+    function hasNoPlaintextPassword(data) {
+      return !('password' in data) && !('passwordHash' in data);
+    }
+
+    function isNonAdminCreate(data) {
+      return !('role' in data) || (data.role != 'admin' && data.role != 'sub_admin');
+    }
+
+    // Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Startup connection verification doc (no PII)
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // Immutable uniqueness locks for every phone number format variant
+    match /phone_registry/{phoneKey} {
+      allow get: if isValidId(phoneKey);
+      allow list: if true;
+      allow create: if isValidId(phoneKey) &&
+        phoneKey.size() >= 6 && phoneKey.size() <= 24 &&
+        !exists(/databases/$(database)/documents/phone_registry/$(phoneKey)) &&
+        request.resource.data.keys().hasAll(['uid']) &&
+        request.resource.data.uid is string &&
+        request.resource.data.uid.size() > 0 &&
+        request.resource.data.uid.size() <= 128;
+      allow update, delete: if isAdmin();
+    }
+
+    // User profile documents: block plaintext passwords and role escalation
+    match /users/{userId} {
+      allow get: if isValidId(userId);
+      allow list: if true;
+      allow create: if isValidId(userId) &&
+        !exists(/databases/$(database)/documents/users/$(userId)) &&
+        hasNoPlaintextPassword(request.resource.data) &&
+        (isAdmin() || isNonAdminCreate(request.resource.data)) &&
+        (isAdmin() || !('walletBalanceUSD' in request.resource.data) ||
+          (request.resource.data.walletBalanceUSD is number && request.resource.data.walletBalanceUSD <= 0));
+      allow update: if isValidId(userId) &&
+        hasNoPlaintextPassword(request.resource.data) &&
+        (isAdmin() ||
+          ((isOwner(userId) || userId.matches('^phone_[0-9]{6,20}$')) &&
+           !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'isAdmin'])));
+      allow delete: if isAdmin();
+    }
+
+    // Phone lookup accounts: write-once identity creation, no plaintext passwords, no role self-promotion
+    match /phone_accounts/{phoneId} {
+      allow get: if isValidId(phoneId);
+      allow list: if true;
+      allow create: if isValidId(phoneId) &&
+        phoneId.matches('^[0-9]{6,20}$') &&
+        !exists(/databases/$(database)/documents/phone_accounts/$(phoneId)) &&
+        hasNoPlaintextPassword(request.resource.data) &&
+        (isAdmin() || isNonAdminCreate(request.resource.data));
+      allow update: if isValidId(phoneId) &&
+        phoneId.matches('^[0-9]{6,20}$') &&
+        hasNoPlaintextPassword(request.resource.data) &&
+        (isAdmin() || !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'isAdmin']));
+      allow delete: if isAdmin();
+    }
+
+    // Admin registry: super-admin managed
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if isSuperAdminEmail();
+    }
+
+    // Orders collection: structural checks, admin-only deletion
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId);
+      allow list: if true;
+      allow create: if isValidId(orderId) &&
+        request.resource.data.keys().hasAll(['userId']) &&
+        request.resource.data.userId is string &&
+        request.resource.data.userId.size() <= 128;
+      allow update: if isValidId(orderId) &&
+        (isAdmin() || !request.resource.data.diff(resource.data).affectedKeys().hasAny(['userId', 'chargeUSD']));
+      allow delete: if isAdmin();
+    }
+
+    // Transactions collection: structured wallet deposits and debits
+    match /transactions/{transactionId} {
+      allow get: if isValidId(transactionId);
+      allow list: if true;
+      allow create: if isValidId(transactionId) &&
+        request.resource.data.keys().hasAll(['userId', 'amountUSD']) &&
+        request.resource.data.userId is string &&
+        request.resource.data.amountUSD is number;
+      allow update: if isValidId(transactionId) &&
+        (isAdmin() || !request.resource.data.diff(resource.data).affectedKeys().hasAny(['userId', 'amountUSD', 'status']));
+      allow delete: if isAdmin();
+    }
+
+    // Support tickets collection
+    match /tickets/{ticketId} {
+      allow get: if isValidId(ticketId);
+      allow list: if true;
+      allow create, update: if isValidId(ticketId) &&
+        request.resource.data.keys().hasAll(['userId']) &&
+        request.resource.data.userId is string;
+      allow delete: if isAdmin();
+    }
+
+    // AI Conversations collection: user-adapted AI chats and live strategies
+    match /ai_conversations/{convId} {
+      allow get: if isValidId(convId) &&
+        (isAdmin() || isOwner(convId) || convId.matches('^phone_[0-9]{6,20}$'));
+      allow list: if isAdmin();
+      allow create, update: if isValidId(convId) &&
+        (isAdmin() || isOwner(convId) || convId.matches('^phone_[0-9]{6,20}$'));
+      allow delete: if isAdmin();
+    }
+
+    // Referral withdrawal claims collection
+    match /referral_withdrawals/{withdrawalId} {
+      allow get: if isValidId(withdrawalId);
+      allow list: if true;
+      allow create: if isValidId(withdrawalId) &&
+        request.resource.data.keys().hasAll(['userId', 'amountUSD']) &&
+        request.resource.data.userId is string &&
+        request.resource.data.amountUSD is number &&
+        request.resource.data.amountUSD > 0;
+      allow update, delete: if isAdmin();
+    }
+
+    // Promo codes collection: public read to validate, strictly admin create/update/delete
+    match /promo_codes/{promoId} {
+      allow get: if isValidId(promoId);
+      allow list: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Device synchronization sessions: strict 6-char PIN, never carries passwords
+    match /sync_sessions/{syncCode} {
+      allow get: if syncCode.matches('^[A-Z0-9]{6}$');
+      allow list: if false;
+      allow create, update: if syncCode.matches('^[A-Z0-9]{6}$') &&
+        hasNoPlaintextPassword(request.resource.data) &&
+        request.resource.data.keys().hasAll(['uid']) &&
+        request.resource.data.uid is string;
+      allow delete: if syncCode.matches('^[A-Z0-9]{6}$');
+    }
+  }
+}

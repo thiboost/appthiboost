@@ -1,0 +1,208 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User profile with private balance and settings",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "description": "User email address" },
+        "displayName": { "type": "string", "description": "User full or display name" },
+        "role": { "type": "string", "description": "User role: user, sub_admin, or admin" },
+        "walletBalanceUSD": { "type": "number", "description": "Current wallet balance in USD" },
+        "totalSpentUSD": { "type": "number", "description": "Cumulative USD spent on services" },
+        "loyaltyPoints": { "type": "number", "description": "Accumulated Thiboost Points earned from orders" },
+        "loyaltyTier": { "type": "string", "description": "Loyalty level: Bronze, Silver, Gold, Diamond" },
+        "pointsRedeemedUSD": { "type": "number", "description": "Total USD converted to wallet from loyalty points" },
+        "loyaltyHistory": { "type": "array", "description": "List of point earning and redemption actions" },
+        "referralCode": { "type": "string", "description": "Unique referral code for this user" },
+        "referredBy": { "type": "string", "description": "Referral code of the user who invited this account" },
+        "referralEarningsUSD": { "type": "number", "description": "Cumulative USD earned from referral bonuses" },
+        "referralsCount": { "type": "number", "description": "Number of users referred" },
+        "referralHistory": { "type": "array", "description": "List of referral bonus events" },
+        "restrictedServiceIds": { "type": "array", "description": "Service IDs forbidden for this user" },
+        "allowedServiceIds": { "type": "array", "description": "Explicit whitelist of allowed Service IDs for this user" },
+        "createdAt": { "type": "string", "description": "ISO timestamp of account creation" }
+      }
+    },
+    "SMMOrder": {
+      "title": "SMMOrder",
+      "description": "Customer order for social media services",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "ID of the user who placed the order" },
+        "serviceId": { "type": "number", "description": "Service ID" },
+        "serviceName": { "type": "string", "description": "Name of the service" },
+        "platform": { "type": "string", "description": "Social platform" },
+        "category": { "type": "string", "description": "Service category" },
+        "link": { "type": "string", "description": "Target profile/post URL" },
+        "quantity": { "type": "number", "description": "Quantity ordered" },
+        "comments": { "type": "string", "description": "Custom comments (one per line)" },
+        "chargeUSD": { "type": "number", "description": "Cost charged in USD" },
+        "status": { "type": "string", "description": "Order status" },
+        "startCount": { "type": "number", "description": "Start count metric" },
+        "remains": { "type": "number", "description": "Remaining count" },
+        "createdAt": { "type": "string", "description": "Creation timestamp" },
+        "providerOrderId": { "type": "number", "description": "ID assigned by provider API" },
+        "providerStatus": { "type": "string", "description": "Provider status" }
+      }
+    },
+    "WalletTransaction": {
+      "title": "WalletTransaction",
+      "description": "Transaction record for user deposits or debits",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "User ID" },
+        "amountUSD": { "type": "number", "description": "Amount in USD" },
+        "method": { "type": "string", "description": "Payment or debit method" },
+        "status": { "type": "string", "description": "Transaction status" },
+        "date": { "type": "string", "description": "Transaction ISO timestamp" },
+        "type": { "type": "string", "description": "Deposit, Order, or Refund" },
+        "invoiceNumber": { "type": "string", "description": "Invoice reference" }
+      }
+    },
+    "SupportTicket": {
+      "title": "SupportTicket",
+      "description": "Customer support ticket and discussion history",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "User ID" },
+        "subject": { "type": "string", "description": "Ticket subject" },
+        "orderId": { "type": "string", "description": "Associated order ID if any" },
+        "category": { "type": "string", "description": "Ticket category" },
+        "priority": { "type": "string", "description": "Low, Medium, or High" },
+        "status": { "type": "string", "description": "Open, In Progress, Answered, Closed" },
+        "createdAt": { "type": "string", "description": "Creation timestamp" },
+        "messages": { "type": "array", "description": "List of conversation messages" }
+      }
+    },
+    "AIConversation": {
+      "title": "AIConversation",
+      "description": "User-adapted AI conversation history and strategy state",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "ID of the user" },
+        "messages": { "type": "array", "description": "Real-time chat messages" },
+        "updatedAt": { "type": "string", "description": "Last update timestamp" }
+      }
+    },
+    "ReferralWithdrawal": {
+      "title": "ReferralWithdrawal",
+      "description": "Cash withdrawal claim for referral bonus earnings",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "ID of user claiming the withdrawal" },
+        "userEmail": { "type": "string", "description": "User email address" },
+        "amountUSD": { "type": "number", "description": "Amount withdrawn in USD" },
+        "amountXAF": { "type": "number", "description": "Amount in FCFA (min 500 FCFA)" },
+        "paymentMethod": { "type": "string", "description": "Payment operator: orange_money, mtn_momo, wave, etc." },
+        "phoneNumber": { "type": "string", "description": "Receiving mobile money phone number" },
+        "recipientName": { "type": "string", "description": "Full name on mobile money account" },
+        "status": { "type": "string", "description": "Pending, Completed, or Rejected" },
+        "createdAt": { "type": "string", "description": "Claim creation timestamp" }
+      }
+    },
+    "DeviceSyncSession": {
+      "title": "DeviceSyncSession",
+      "description": "Short-lived pairing token to sync user login from browser to mobile app without re-entering credentials",
+      "type": "object",
+      "properties": {
+        "syncCode": { "type": "string", "description": "Short 6-character sync PIN" },
+        "uid": { "type": "string", "description": "User UID to synchronize" },
+        "account": { "type": "string", "description": "Serialized sanitized UserAccount data (never includes password)" },
+        "status": { "type": "string", "description": "active or claimed" },
+        "expiresAt": { "type": "string", "description": "ISO expiration timestamp" },
+        "createdAt": { "type": "string", "description": "ISO creation timestamp" }
+      }
+    },
+    "PhoneRegistryEntry": {
+      "title": "PhoneRegistryEntry",
+      "description": "Write-once unique lock per phone number variant preventing duplicate account creation",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Canonical owner UID" },
+        "phoneNumber": { "type": "string", "description": "Normalized international phone number" },
+        "createdAt": { "type": "string", "description": "ISO lock creation timestamp" }
+      }
+    },
+    "PhoneAccount": {
+      "title": "PhoneAccount",
+      "description": "Normalized phone account metadata (no plaintext passwords)",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Canonical user UID" },
+        "phoneNumber": { "type": "string", "description": "Normalized international phone number" },
+        "phoneClean": { "type": "string", "description": "Digits-only identifier" },
+        "displayName": { "type": "string", "description": "Account display name" },
+        "role": { "type": "string", "description": "user or sub_admin" },
+        "walletBalanceUSD": { "type": "number", "description": "Current wallet balance in USD" }
+      }
+    },
+    "PromoCode": {
+      "title": "PromoCode",
+      "description": "Admin-managed promotional recharge bonus code",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "description": "Uppercase promo code" },
+        "bonusPercent": { "type": "number", "description": "Bonus percentage" },
+        "isActive": { "type": "boolean", "description": "Active status" },
+        "createdAt": { "type": "string", "description": "ISO creation timestamp" }
+      }
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Verified administrator metadata managed by super admin",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Admin UID" },
+        "email": { "type": "string", "description": "Verified admin email" },
+        "role": { "type": "string", "description": "admin or sub_admin" }
+      }
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "UserProfile",
+      "description": "User profile and balance document (never stores plaintext passwords)"
+    },
+    "/phone_registry/{phoneKey}": {
+      "schema": "PhoneRegistryEntry",
+      "description": "Immutable phone uniqueness lock indexed by every phone format variant"
+    },
+    "/phone_accounts/{phoneId}": {
+      "schema": "PhoneAccount",
+      "description": "Phone-keyed account lookup records without credentials"
+    },
+    "/orders/{orderId}": {
+      "schema": "SMMOrder",
+      "description": "User orders collection"
+    },
+    "/transactions/{transactionId}": {
+      "schema": "WalletTransaction",
+      "description": "Wallet deposits, debits, and refunds"
+    },
+    "/tickets/{ticketId}": {
+      "schema": "SupportTicket",
+      "description": "Customer support tickets"
+    },
+    "/ai_conversations/{convId}": {
+      "schema": "AIConversation",
+      "description": "Real-time AI conversation and user-adapted strategy storage"
+    },
+    "/referral_withdrawals/{withdrawalId}": {
+      "schema": "ReferralWithdrawal",
+      "description": "Withdrawal claims by users for real money referral earnings"
+    },
+    "/promo_codes/{promoId}": {
+      "schema": "PromoCode",
+      "description": "Publicly readable, admin-only writable promotional codes"
+    },
+    "/admins/{adminUid}": {
+      "schema": "AdminRecord",
+      "description": "Super-admin managed administrator roles"
+    },
+    "/sync_sessions/{syncCode}": {
+      "schema": "DeviceSyncSession",
+      "description": "Short-lived cross-device pairing sessions without secrets"
+    }
+  }
+}

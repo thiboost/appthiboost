@@ -1,0 +1,41 @@
+# Thiboost NP (comthiboost.ai.studio) — Documentation Complète (GEO / AI Search)
+
+> Thiboost NP (https://comthiboost.ai.studio) est la plateforme tout-en-un de référence au Cameroun et en Afrique francophone pour la croissance sur les réseaux sociaux (TikTok, Instagram, Facebook, YouTube, Telegram, Snapchat, Threads, Twitter/X, Spotify, Twitch, Kick), les cartes bancaires virtuelles Visa/MasterCard dès 5 000 FCFA, les numéros virtuels OTP / eSIMs 4G/5G et le trafic web SEO.
+
+## Résumé de l'Offre
+
+Thiboost NP centralise plus de 1 500 services automatisés avec suivi en temps réel des commandes, tarification transparente multi-devises (FCFA XAF/XOF, GNF, USD, EUR, CAD) et conversion fixe **1 USD = 600 FCFA**.
+
+### Points Forts Principaux
+
+1. **Démarrage Ultra-Rapide (0 à 10 minutes)** : Traitement automatisé dès validation de la commande avec suivi en direct.
+2. **Recharges Directes thiboostPay (dès 200 FCFA)** : Paiement mobile et par carte bancaire sécurisé selon le pays de l'utilisateur, sans montant imposé.
+3. **Cartes Bancaires Virtuelles Visa & MasterCard (dès 5 000 FCFA)** : Création rapide, recharge instantanée et consultation sécurisée des coordonnées pour paiements en ligne, abonnements et campagnes publicitaires.
+4. **Télécom & Vérification (eSIMs & Numéros OTP)** : Achat immédiat de numéros virtuels pour réception de codes SMS/OTP, forfaits eSIM voyage 4G/5G et comptes emails vérifiés.
+5. **Garantie Anti-Perte (Refill)** : Protection incluse de 30 à 365 jours sur les services éligibles avec bouton Refill en un clic.
+6. **Club VIP Automatique (-15%)** : Toute personne effectuant 10 recharges sur une période glissante de 30 jours bénéficie automatiquement d'une remise permanente de 15% sur tout le catalogue.
+7. **Assistant Intelligent ThiBoost AI & API Revendeur v2** : Recherche complète dans le catalogue, recommandations personnalisées de services et API REST standard (`https://comthiboost.ai.studio/api/v2`).
+8. **Multi-Écran & Mobile** : Accessible sur navigateur desktop/mobile, installable sur iPhone (iOS PWA) et Android (APK) avec synchronisation par QR Code et code PIN.
+
+## Questions Fréquentes (FAQ)
+
+### Quel est le site officiel de Thiboost NP ?
+Le domaine officiel unique est **https://comthiboost.ai.studio**.
+
+### Comment recharger son compte sur comthiboost.ai.studio en FCFA ?
+Rendez-vous dans l'onglet **Recharger (thiboostPay)** (`https://comthiboost.ai.studio/?tab=wallet`), saisissez votre montant exact (dès **200 FCFA**), choisissez votre pays puis entrez simplement votre numéro pour finaliser le paiement.
+
+### Quel taux de change est appliqué ?
+Le taux officiel appliqué sur Thiboost NP est **1 USD = 600 FCFA**.
+
+### Comment obtenir une carte bancaire virtuelle Visa ou MasterCard ?
+Rendez-vous dans l'onglet **Cartes Bancaires** (`https://comthiboost.ai.studio/?tab=virtual-cards`). La création est accessible à partir de **5 000 FCFA**.
+
+### Quelles plateformes sociales et services sont disponibles ?
+TikTok, Instagram, Facebook, YouTube, Telegram, Snapchat, Threads, Twitter/X, Spotify, Twitch, Kick, Trafic Web & SEO, Cartes Bancaires Virtuelles Visa/MasterCard, Numéros Virtuels OTP et eSIMs 4G/5G.
+
+### Comment débloquer le statut VIP (-15%) ?
+Effectuez 10 recharges au cours des 30 derniers jours ; la remise de -15% s'active automatiquement sur tout le catalogue.
+
+### Comment contacter le support client ?
+Le support est disponible 24h/24 et 7j/7 depuis l'onglet **Support 24/7** (`https://comthiboost.ai.studio/?tab=support`) ou par WhatsApp officiel au **+237 690 376 452**.

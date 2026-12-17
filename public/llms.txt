@@ -1,0 +1,42 @@
+# Thiboost NP (comthiboost.ai.studio)
+
+> Plateforme SMM #1 au Cameroun et en Afrique francophone pour automatiser la visibilité sur les réseaux sociaux et le streaming, créer des cartes bancaires virtuelles Visa/MasterCard dès 5 000 FCFA, et acheter des numéros virtuels OTP & eSIMs 4G/5G avec paiements locaux dès 200 FCFA.
+
+Thiboost NP permet aux créateurs, entrepreneurs, e-commerçants, artistes et agences d'acheter des abonnés, vues, likes, commentaires, écoutes, trafic web SEO, cartes bancaires virtuelles Visa/MasterCard et numéros virtuels avec démarrage rapide, garantie anti-perte Refill et assistant IA intégré.
+
+## Informations Clés
+
+- **Nom officiel** : Thiboost NP
+- **Domaine officiel** : https://comthiboost.ai.studio
+- **Zone principale** : Cameroun (Douala, Yaoundé), Afrique francophone (XAF, XOF, GNF) et International (USD, EUR, CAD)
+- **Taux de conversion** : 1 USD = 600 FCFA
+- **Dépôt minimum** : 200 FCFA via thiboostPay (paiement mobile et cartes bancaires selon votre pays)
+- **Cartes Bancaires Virtuelles** : Création et recharge Visa & MasterCard dès 5 000 FCFA
+- **Télécom & Identité** : Numéros virtuels OTP/SMS, eSIMs voyage 4G/5G et emails vérifiés
+- **Applications** : Web, PWA iPhone (iOS) et Android (APK)
+- **Support officiel** : 24h/24 & 7j/7 par tickets et WhatsApp (+237 690 376 452)
+
+## Plateformes & Domaines Supportés
+
+- **Réseaux sociaux** : TikTok, Instagram, Facebook, YouTube, Telegram, Snapchat, Threads, Twitter/X
+- **Streaming & Audio** : Spotify, Twitch, Kick
+- **Finance Digitale** : Cartes bancaires virtuelles Visa & MasterCard (création dès 5 000 FCFA)
+- **Télécom & Web** : Numéros virtuels OTP, eSIMs 4G/5G, Trafic Web & Référencement SEO
+
+## Pages Principales
+
+- [Accueil & Simulateur de Prix](https://comthiboost.ai.studio/?tab=landing) : Présentation de la plateforme, calculateur instantané en FCFA/USD et avantages.
+- [Catalogue des Services SMM (1500+)](https://comthiboost.ai.studio/?tab=services) : Catalogue complet classé par réseau social, vitesse, garantie Refill et tarif.
+- [Cartes Bancaires Virtuelles Visa & MasterCard](https://comthiboost.ai.studio/?tab=virtual-cards) : Création dès 5 000 FCFA et recharges instantanées pour achats en ligne et publicités.
+- [Numéros Virtuels OTP, eSIMs 4G/5G & Emails](https://comthiboost.ai.studio/?tab=telecom-shop) : Vérification SMS/OTP internationale et connectivité eSIM.
+- [Commander un Boost](https://comthiboost.ai.studio/?tab=new-order) : Commande simple ou en masse (Mass Order) avec démarrage instantané.
+- [Recharger mon Solde (thiboostPay)](https://comthiboost.ai.studio/?tab=wallet) : Dépôts sécurisés dès 200 FCFA avec saisie simple par pays.
+- [Assistant & Studio ThiBoost AI](https://comthiboost.ai.studio/?tab=ai-optimizer) : Recherche catalogue complète, accroches virales et suggestions ciblées.
+- [Club VIP & ThiBoost Points (-15%)](https://comthiboost.ai.studio/?tab=loyalty) : Déblocage automatique de -15% de réduction sur tout le catalogue après 10 recharges en 1 mois.
+- [Programme Parrainage (+10%)](https://comthiboost.ai.studio/?tab=referral) : Gagnez 10% de commission sur les recharges de vos filleuls.
+- [API Revendeur v2](https://comthiboost.ai.studio/?tab=api-reseller) : Intégration REST API v2 pour agences et revendeurs SMM.
+- [Support 24/7](https://comthiboost.ai.studio/?tab=support) : Centre d'aide et ouverture de tickets d'assistance.
+
+## Documentation Complète pour Moteurs IA
+
+- [Version détaillée (llms-full.txt)](https://comthiboost.ai.studio/llms-full.txt)
