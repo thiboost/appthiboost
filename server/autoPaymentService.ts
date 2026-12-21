@@ -1,15 +1,8 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import Stripe from 'stripe';
 
-export type AutoPaymentProviderId =
-  | 'saspay'
-  | 'stripe'
-  | 'fapshi'
-  | 'paystack'
-  | 'flutterwave'
-  | 'cinetpay';
+export type AutoPaymentProviderId = 'saspay';
 
 export interface AutoPaymentProviderMeta {
   id: AutoPaymentProviderId;
@@ -82,17 +75,35 @@ export const SASPAY_OFFICIAL_PAYMENT_LINK =
   'https://link.saspay.me/mmzrf_zfa_k';
 export const EXCHANGE_RATE_XAF = 600;
 
-// Ephemeral fallback secret stays strictly in process memory (never written to disk or .env.example)
-const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+// Persistent runtime fallback secret (gitignored server/.payment_session_secret) so checkout links survive server restarts
+const PAYMENT_SECRET_FILE = path.resolve(process.cwd(), 'server', '.payment_session_secret');
+let cachedPaymentSecret = '';
 function getSessionSecret(): string {
   const configured = (process.env.PAYMENT_SESSION_SECRET || '').trim();
-  return configured.length >= 16 ? configured : EPHEMERAL_SESSION_SECRET;
+  if (configured.length >= 16) return configured;
+  if (cachedPaymentSecret) return cachedPaymentSecret;
+  try {
+    if (fs.existsSync(PAYMENT_SECRET_FILE)) {
+      const fromDisk = fs.readFileSync(PAYMENT_SECRET_FILE, 'utf8').trim();
+      if (fromDisk.length >= 32) {
+        cachedPaymentSecret = fromDisk;
+        return cachedPaymentSecret;
+      }
+    }
+    fs.mkdirSync(path.dirname(PAYMENT_SECRET_FILE), { recursive: true });
+    cachedPaymentSecret = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(PAYMENT_SECRET_FILE, cachedPaymentSecret, { encoding: 'utf8', mode: 0o600 });
+    return cachedPaymentSecret;
+  } catch {
+    cachedPaymentSecret = crypto.randomBytes(32).toString('hex');
+    return cachedPaymentSecret;
+  }
 }
 
 // Retained exclusively for Virtual Bank Cards (Visa / MasterCard) in server/virtualCardService.ts
 export function getIkeePayCredentials() {
   const publicKey = (process.env.IKEEPAY_PUBLIC_KEY || '').trim();
-  const secretKey = (process.env.IKEEPAY_SECRET_KEY || process.env.IKEEPAY_API_KEY || '').trim();
+  const secretKey = (process.env.IKEEPAY_SECRET_KEY || '').trim();
   const webhookSecret = (process.env.IKEEPAY_WEBHOOK_SECRET || '').trim();
   const apiBaseUrl = (process.env.IKEEPAY_API_BASE_URL || 'https://api.ikeepay.com')
     .trim()
@@ -197,11 +208,6 @@ export function verifyCheckoutSignature(
 
 const ALLOWED_REDIRECT_HOSTS: Record<AutoPaymentProviderId, string[]> = {
   saspay: ['link.saspay.me', 'pay.saspay.me', 'saspay.me', 'checkout.saspay.me', 'app.saspay.me'],
-  stripe: ['checkout.stripe.com'],
-  fapshi: ['checkout.fapshi.com', 'live.fapshi.com', 'fapshi.com'],
-  paystack: ['checkout.paystack.com', 'standard.paystack.co'],
-  flutterwave: ['checkout.flutterwave.com', 'checkout-v2.dev-flutterwave.com', 'ravemodal-dev.herokuapp.com'],
-  cinetpay: ['checkout.cinetpay.com', 'api-checkout.cinetpay.com'],
 };
 
 export function isAllowedProviderRedirectUrl(provider: AutoPaymentProviderId, targetUrl: string): boolean {
@@ -216,22 +222,11 @@ export function isAllowedProviderRedirectUrl(provider: AutoPaymentProviderId, ta
   }
 }
 
-function getStripeInstance(): Stripe | null {
-  const key = (process.env.STRIPE_SECRET_KEY || '').trim();
-  if (!key || (!key.startsWith('sk_') && !key.startsWith('rk_'))) return null;
-  return new Stripe(key);
-}
-
 /**
- * Returns automated payment catalog. Primary processor uses thiboostPay branding.
+ * Returns automated payment catalog (thiboostPay / SasPay).
  */
 export function getAutoPaymentProvidersCatalog(): AutoPaymentProviderMeta[] {
-  const stripeKey = (process.env.STRIPE_SECRET_KEY || '').trim();
   const saspayCreds = getSasPayCredentials();
-  const fapshiConfigured = Boolean((process.env.FAPSHI_API_USER || '').trim() && (process.env.FAPSHI_API_KEY || '').trim());
-  const paystackConfigured = Boolean((process.env.PAYSTACK_SECRET_KEY || '').trim());
-  const flutterwaveConfigured = Boolean((process.env.FLUTTERWAVE_SECRET_KEY || '').trim());
-  const cinetpayConfigured = Boolean((process.env.CINETPAY_API_KEY || '').trim() && (process.env.CINETPAY_SITE_ID || '').trim());
 
   return [
     {
@@ -248,76 +243,6 @@ export function getAutoPaymentProvidersCatalog(): AutoPaymentProviderMeta[] {
       configured: saspayCreds.configured,
       requiresServerConfirmation: true,
       requiredEnvVars: ['SASPAY_API_KEY'],
-    },
-    {
-      id: 'stripe',
-      name: 'Stripe — Cartes Bancaires Internationales',
-      shortLabel: 'Stripe',
-      badge: 'Cartes & Apple Pay',
-      description: 'Paiement par carte bancaire Visa, Mastercard, Amex, Apple Pay et Google Pay.',
-      supportedMethods: ['Visa', 'Mastercard', 'Amex', 'Apple Pay', 'Google Pay'],
-      currencyMode: 'custom',
-      minUSD: 0.5,
-      minFCFA: 300,
-      configured: Boolean(stripeKey && (stripeKey.startsWith('sk_') || stripeKey.startsWith('rk_'))),
-      requiresServerConfirmation: true,
-      requiredEnvVars: ['STRIPE_SECRET_KEY'],
-    },
-    {
-      id: 'fapshi',
-      name: 'Fapshi — Mobile Money Afrique Centrale',
-      shortLabel: 'Fapshi',
-      badge: 'Mobile Money',
-      description: 'Paiement par MTN MoMo et Orange Money via Fapshi.',
-      supportedMethods: ['MTN MoMo', 'Orange Money'],
-      currencyMode: 'custom',
-      minUSD: 0.3333,
-      minFCFA: 200,
-      configured: fapshiConfigured,
-      requiresServerConfirmation: true,
-      requiredEnvVars: ['FAPSHI_API_USER', 'FAPSHI_API_KEY'],
-    },
-    {
-      id: 'paystack',
-      name: 'Paystack — Cartes & Mobile Money',
-      shortLabel: 'Paystack',
-      badge: 'International',
-      description: 'Paiement par carte bancaire et Mobile Money via Paystack.',
-      supportedMethods: ['Visa', 'Mastercard', 'Mobile Money', 'Bank Transfer'],
-      currencyMode: 'custom',
-      minUSD: 0.3333,
-      minFCFA: 200,
-      configured: paystackConfigured,
-      requiresServerConfirmation: true,
-      requiredEnvVars: ['PAYSTACK_SECRET_KEY'],
-    },
-    {
-      id: 'flutterwave',
-      name: 'Flutterwave — Cartes & Mobile Money',
-      shortLabel: 'Flutterwave',
-      badge: 'Multi-Devises',
-      description: 'Paiement par carte bancaire, Mobile Money et M-Pesa via Flutterwave.',
-      supportedMethods: ['Visa', 'Mastercard', 'Mobile Money', 'M-Pesa'],
-      currencyMode: 'custom',
-      minUSD: 0.3333,
-      minFCFA: 200,
-      configured: flutterwaveConfigured,
-      requiresServerConfirmation: true,
-      requiredEnvVars: ['FLUTTERWAVE_SECRET_KEY'],
-    },
-    {
-      id: 'cinetpay',
-      name: 'CinetPay — Mobile Money CEMAC & UEMOA',
-      shortLabel: 'CinetPay',
-      badge: 'CEMAC & UEMOA',
-      description: 'Paiement par Orange Money, MTN MoMo, Wave et Moov Money via CinetPay.',
-      supportedMethods: ['Orange Money', 'MTN MoMo', 'Wave', 'Moov Money'],
-      currencyMode: 'custom',
-      minUSD: 0.3333,
-      minFCFA: 200,
-      configured: cinetpayConfigured,
-      requiresServerConfirmation: true,
-      requiredEnvVars: ['CINETPAY_API_KEY', 'CINETPAY_SITE_ID'],
     },
   ];
 }
@@ -405,8 +330,6 @@ export async function initiatePlatformCheckout(params: {
 
   const sig = signCheckoutToken(checkoutId, params.provider, params.userId);
   const returnUrl = `${params.appBaseUrl}/?payment_provider=${params.provider}&payment_checkout=${checkoutId}&sig=${sig}`;
-  const cancelUrl = `${params.appBaseUrl}/?payment_provider=${params.provider}&payment_checkout=${checkoutId}&payment_cancelled=1`;
-  const webhookUrl = `${params.appBaseUrl}/api/wallet/payments/webhook/${params.provider}`;
 
   const cleanPhone = (params.phoneNumber || '').replace(/[^\d+]/g, '').slice(0, 20);
   const cleanOperator = (params.detectedOperator || '').trim().slice(0, 60);
@@ -490,193 +413,13 @@ export async function initiatePlatformCheckout(params: {
       }
       break;
     }
-
-    case 'stripe': {
-      const stripe = getStripeInstance();
-      if (!stripe) {
-        throw new Error('Stripe Checkout nécessite STRIPE_SECRET_KEY configuré dans les secrets serveur.');
-      }
-      const session = await stripe.checkout.sessions.create({
-        payment_method_types: ['card'],
-        mode: 'payment',
-        line_items: [
-          {
-            price_data: {
-              currency: 'usd',
-              product_data: {
-                name: 'Recharge Portefeuille ThiBoost',
-                description: `Recharge automatique sécurisée ($${baseUSD.toFixed(2)} USD)`,
-              },
-              unit_amount: Math.round(baseUSD * 100),
-            },
-            quantity: 1,
-          },
-        ],
-        customer_email: params.userEmail && params.userEmail.includes('@') ? params.userEmail : undefined,
-        metadata: {
-          checkoutId,
-          userId: params.userId,
-          userEmail: params.userEmail,
-        },
-        success_url: `${returnUrl}&session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: cancelUrl,
-      });
-      if (!session.url) {
-        throw new Error("Stripe n'a pas retourné d'URL de redirection.");
-      }
-      redirectUrl = session.url;
-      providerRef = session.id;
-      break;
-    }
-
-    case 'fapshi': {
-      const apiuser = (process.env.FAPSHI_API_USER || '').trim();
-      const apikey = (process.env.FAPSHI_API_KEY || '').trim();
-      if (!apiuser || !apikey) {
-        throw new Error('Fapshi nécessite FAPSHI_API_USER et FAPSHI_API_KEY configurés dans les secrets serveur.');
-      }
-      const res = await fetch('https://live.fapshi.com/initiate-pay', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          apiuser,
-          apikey,
-        },
-        body: JSON.stringify({
-          amount: Math.max(100, amountXAF),
-          email: params.userEmail && params.userEmail.includes('@') ? params.userEmail : undefined,
-          userId: params.userId,
-          externalId: checkoutId,
-          redirectUrl: returnUrl,
-          message: `Recharge ThiBoost (${checkoutId})`,
-        }),
-        signal: AbortSignal.timeout(12000),
-      });
-      const data: any = await res.json().catch(() => null);
-      if (!res.ok || !data?.link || !data?.transId) {
-        throw new Error(data?.message || 'Fapshi n’a pas retourné de lien de paiement valide.');
-      }
-      redirectUrl = String(data.link);
-      providerRef = String(data.transId);
-      break;
-    }
-
-    case 'paystack': {
-      const secret = (process.env.PAYSTACK_SECRET_KEY || '').trim();
-      if (!secret) {
-        throw new Error('Paystack nécessite PAYSTACK_SECRET_KEY configuré dans les secrets serveur.');
-      }
-      const paystackCurrency = (process.env.PAYSTACK_CURRENCY || 'USD').trim().toUpperCase();
-      const paystackAmount =
-        paystackCurrency === 'XOF' ? amountXAF * 100 : Math.round(baseUSD * 100);
-      const res = await fetch('https://api.paystack.co/transaction/initialize', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${secret}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          email: params.userEmail && params.userEmail.includes('@') ? params.userEmail : 'client@thiboost.online',
-          amount: paystackAmount,
-          currency: paystackCurrency,
-          reference: checkoutId,
-          callback_url: returnUrl,
-          metadata: { checkoutId, userId: params.userId },
-        }),
-        signal: AbortSignal.timeout(12000),
-      });
-      const data: any = await res.json().catch(() => null);
-      if (!res.ok || !data?.status || !data?.data?.authorization_url) {
-        throw new Error(data?.message || 'Paystack n’a pas pu initialiser la session de paiement.');
-      }
-      redirectUrl = String(data.data.authorization_url);
-      providerRef = String(data.data.reference || checkoutId);
-      break;
-    }
-
-    case 'flutterwave': {
-      const secret = (process.env.FLUTTERWAVE_SECRET_KEY || '').trim();
-      if (!secret) {
-        throw new Error('Flutterwave nécessite FLUTTERWAVE_SECRET_KEY configuré dans les secrets serveur.');
-      }
-      const res = await fetch('https://api.flutterwave.com/v3/payments', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${secret}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          tx_ref: checkoutId,
-          amount: baseUSD,
-          currency: 'USD',
-          redirect_url: returnUrl,
-          customer: {
-            email: params.userEmail && params.userEmail.includes('@') ? params.userEmail : 'client@thiboost.online',
-            phonenumber: cleanPhone || undefined,
-          },
-          meta: { checkoutId, userId: params.userId },
-          customizations: {
-            title: 'thiboostPay',
-            description: 'Recharge portefeuille sécurisée',
-          },
-        }),
-        signal: AbortSignal.timeout(12000),
-      });
-      const data: any = await res.json().catch(() => null);
-      if (!res.ok || data?.status !== 'success' || !data?.data?.link) {
-        throw new Error(data?.message || 'Flutterwave n’a pas retourné de lien de paiement.');
-      }
-      redirectUrl = String(data.data.link);
-      providerRef = checkoutId;
-      break;
-    }
-
-    case 'cinetpay': {
-      const apikey = (process.env.CINETPAY_API_KEY || '').trim();
-      const siteId = (process.env.CINETPAY_SITE_ID || '').trim();
-      if (!apikey || !siteId) {
-        throw new Error('CinetPay nécessite CINETPAY_API_KEY et CINETPAY_SITE_ID configurés dans les secrets serveur.');
-      }
-      const cinetAmount = Math.max(100, Math.ceil(amountXAF / 5) * 5);
-      const res = await fetch('https://api-checkout.cinetpay.com/v2/payment', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          apikey,
-          site_id: siteId,
-          transaction_id: checkoutId,
-          amount: cinetAmount,
-          currency: 'XAF',
-          description: `Recharge ThiBoost (${checkoutId})`,
-          return_url: returnUrl,
-          notify_url: webhookUrl,
-          channels: 'ALL',
-          customer_email: params.userEmail && params.userEmail.includes('@') ? params.userEmail : 'client@thiboost.online',
-          customer_phone_number: cleanPhone || undefined,
-          metadata: JSON.stringify({ checkoutId, userId: params.userId }),
-        }),
-        signal: AbortSignal.timeout(12000),
-      });
-      const data: any = await res.json().catch(() => null);
-      if (!res.ok || data?.code !== '201' || !data?.data?.payment_url) {
-        throw new Error(data?.description || data?.message || 'CinetPay n’a pas retourné de lien de paiement.');
-      }
-      redirectUrl = String(data.data.payment_url);
-      providerRef = checkoutId;
-      break;
-    }
   }
 
   if (!redirectUrl || !isAllowedProviderRedirectUrl(params.provider, redirectUrl)) {
     throw new Error("L'URL de redirection retournée par la plateforme n'est pas autorisée.");
   }
 
-  const displayProviderName =
-    params.provider === 'saspay'
-      ? cleanOperator
-        ? `thiboostPay (${cleanOperator})`
-        : 'thiboostPay'
-      : meta.shortLabel;
+  const displayProviderName = cleanOperator ? `thiboostPay (${cleanOperator})` : 'thiboostPay';
 
   const now = Date.now();
   const record: AutoCheckoutRecord = {
@@ -757,205 +500,6 @@ export async function verifyCheckoutWithPlatform(
   }
 
   switch (checkout.provider) {
-    case 'stripe': {
-      const stripe = getStripeInstance();
-      const sessionId = (extraParams?.sessionId || checkout.providerRef || '').trim();
-      if (!stripe || !sessionId) {
-        return { confirmed: false, platformStatus: 'PENDING', message: 'En attente de confirmation Stripe.' };
-      }
-      const session = await stripe.checkout.sessions.retrieve(sessionId);
-      if (
-        session.payment_status === 'paid' &&
-        session.metadata?.checkoutId === checkout.checkoutId &&
-        session.metadata?.userId === checkout.userId
-      ) {
-        const paidUSD = Number(((session.amount_total || 0) / 100).toFixed(2));
-        if (paidUSD + 0.02 < checkout.baseUSD) {
-          return {
-            confirmed: false,
-            platformStatus: 'AMOUNT_MISMATCH',
-            message: 'Le montant payé sur Stripe ne correspond pas au montant de la session.',
-          };
-        }
-        return {
-          confirmed: true,
-          platformTxId: session.id,
-          platformStatus: 'PAID',
-          verifiedAmountUSD: paidUSD,
-          message: 'Paiement vérifié directement auprès des serveurs Stripe.',
-        };
-      }
-      return {
-        confirmed: false,
-        platformStatus: String(session.payment_status || 'unpaid').toUpperCase(),
-        message: 'Paiement non encore finalisé côté Stripe.',
-      };
-    }
-
-    case 'fapshi': {
-      const apiuser = (process.env.FAPSHI_API_USER || '').trim();
-      const apikey = (process.env.FAPSHI_API_KEY || '').trim();
-      const transId = (extraParams?.transactionId || checkout.providerRef || '').trim();
-      if (!apiuser || !apikey || !transId) {
-        return { confirmed: false, platformStatus: 'PENDING', message: 'En attente de confirmation Fapshi.' };
-      }
-      const resp = await fetch(`https://live.fapshi.com/payment-status/${encodeURIComponent(transId)}`, {
-        method: 'GET',
-        headers: { apiuser, apikey, Accept: 'application/json' },
-        signal: AbortSignal.timeout(10000),
-      });
-      const data: any = await resp.json().catch(() => null);
-      if (resp.ok && String(data?.status).toUpperCase() === 'SUCCESSFUL') {
-        if (data?.externalId && data.externalId !== checkout.checkoutId) {
-          return { confirmed: false, platformStatus: 'REF_MISMATCH', message: 'Référence Fapshi discordante.' };
-        }
-        const paidXAF = Number(data?.amount || 0);
-        if (paidXAF > 0 && paidXAF + 5 < checkout.amountXAF) {
-          return { confirmed: false, platformStatus: 'AMOUNT_MISMATCH', message: 'Montant Fapshi insuffisant.' };
-        }
-        return {
-          confirmed: true,
-          platformTxId: String(data.transId || transId),
-          platformStatus: 'SUCCESSFUL',
-          verifiedAmountUSD: checkout.baseUSD,
-          message: 'Paiement confirmé en direct par Fapshi.',
-        };
-      }
-      return {
-        confirmed: false,
-        platformStatus: String(data?.status || 'PENDING').toUpperCase(),
-        message: 'Paiement en attente de validation Fapshi.',
-      };
-    }
-
-    case 'paystack': {
-      const secret = (process.env.PAYSTACK_SECRET_KEY || '').trim();
-      const ref = (extraParams?.reference || checkout.providerRef || checkout.checkoutId).trim();
-      if (!secret) {
-        return { confirmed: false, platformStatus: 'PENDING', message: 'Configuration Paystack manquante.' };
-      }
-      const resp = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(ref)}`, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${secret}`, Accept: 'application/json' },
-        signal: AbortSignal.timeout(10000),
-      });
-      const data: any = await resp.json().catch(() => null);
-      if (resp.ok && data?.status === true && data?.data?.status === 'success') {
-        const psRef = String(data?.data?.reference || '').trim();
-        const psMetaChk = String(data?.data?.metadata?.checkoutId || '').trim();
-        if (psRef !== checkout.checkoutId && psMetaChk !== checkout.checkoutId && psRef !== checkout.providerRef) {
-          return {
-            confirmed: false,
-            platformStatus: 'REF_MISMATCH',
-            message: 'Référence Paystack discordante avec la session en cours.',
-          };
-        }
-        const psCurrency = String(data?.data?.currency || '').toUpperCase();
-        const psAmountMajor = Number(data?.data?.amount || 0) / 100;
-        if (psAmountMajor > 0) {
-          if (psCurrency === 'USD' && psAmountMajor + 0.05 < checkout.baseUSD) {
-            return { confirmed: false, platformStatus: 'AMOUNT_MISMATCH', message: 'Montant Paystack insuffisant.' };
-          }
-          if ((psCurrency === 'XAF' || psCurrency === 'XOF') && psAmountMajor < checkout.amountXAF * 0.92) {
-            return { confirmed: false, platformStatus: 'AMOUNT_MISMATCH', message: 'Montant FCFA Paystack insuffisant.' };
-          }
-        }
-        const txId = String(data.data.id || psRef || ref);
-        if (isPlatformRefAlreadyUsed('paystack', txId)) {
-          return { confirmed: false, platformStatus: 'REF_ALREADY_USED', message: 'Transaction Paystack déjà créditée.' };
-        }
-        return {
-          confirmed: true,
-          platformTxId: txId,
-          platformStatus: 'SUCCESS',
-          verifiedAmountUSD: checkout.baseUSD,
-          message: 'Paiement confirmé en direct par Paystack.',
-        };
-      }
-      return {
-        confirmed: false,
-        platformStatus: String(data?.data?.status || 'PENDING').toUpperCase(),
-        message: 'Paiement non encore confirmé par Paystack.',
-      };
-    }
-
-    case 'flutterwave': {
-      const secret = (process.env.FLUTTERWAVE_SECRET_KEY || '').trim();
-      if (!secret) {
-        return { confirmed: false, platformStatus: 'PENDING', message: 'Configuration Flutterwave manquante.' };
-      }
-      const txId = (extraParams?.transactionId || '').trim();
-      const url = txId
-        ? `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(txId)}/verify`
-        : `https://api.flutterwave.com/v3/transactions/verify_by_reference?tx_ref=${encodeURIComponent(checkout.checkoutId)}`;
-      const resp = await fetch(url, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${secret}`, Accept: 'application/json' },
-        signal: AbortSignal.timeout(10000),
-      });
-      const data: any = await resp.json().catch(() => null);
-      if (
-        resp.ok &&
-        data?.status === 'success' &&
-        data?.data?.status === 'successful' &&
-        data?.data?.tx_ref === checkout.checkoutId
-      ) {
-        const paidUSD = Number(data?.data?.charged_amount || data?.data?.amount || checkout.baseUSD);
-        if (paidUSD + 0.05 < checkout.baseUSD) {
-          return { confirmed: false, platformStatus: 'AMOUNT_MISMATCH', message: 'Montant Flutterwave insuffisant.' };
-        }
-        return {
-          confirmed: true,
-          platformTxId: String(data.data.id || checkout.checkoutId),
-          platformStatus: 'SUCCESSFUL',
-          verifiedAmountUSD: checkout.baseUSD,
-          message: 'Paiement confirmé en direct par Flutterwave.',
-        };
-      }
-      return {
-        confirmed: false,
-        platformStatus: String(data?.data?.status || 'PENDING').toUpperCase(),
-        message: 'Paiement non encore confirmé par Flutterwave.',
-      };
-    }
-
-    case 'cinetpay': {
-      const apikey = (process.env.CINETPAY_API_KEY || '').trim();
-      const siteId = (process.env.CINETPAY_SITE_ID || '').trim();
-      if (!apikey || !siteId) {
-        return { confirmed: false, platformStatus: 'PENDING', message: 'Configuration CinetPay manquante.' };
-      }
-      const resp = await fetch('https://api-checkout.cinetpay.com/v2/payment/check', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          apikey,
-          site_id: siteId,
-          transaction_id: checkout.checkoutId,
-        }),
-        signal: AbortSignal.timeout(10000),
-      });
-      const data: any = await resp.json().catch(() => null);
-      if (resp.ok && data?.code === '00' && data?.data?.status === 'ACCEPTED') {
-        const paidXAF = Number(data?.data?.amount || 0);
-        if (paidXAF > 0 && paidXAF + 5 < checkout.amountXAF) {
-          return { confirmed: false, platformStatus: 'AMOUNT_MISMATCH', message: 'Montant CinetPay insuffisant.' };
-        }
-        return {
-          confirmed: true,
-          platformTxId: String(data.data.operator_id || checkout.checkoutId),
-          platformStatus: 'ACCEPTED',
-          verifiedAmountUSD: checkout.baseUSD,
-          message: 'Paiement confirmé en direct par CinetPay.',
-        };
-      }
-      return {
-        confirmed: false,
-        platformStatus: String(data?.data?.status || 'PENDING').toUpperCase(),
-        message: 'Paiement en attente de confirmation CinetPay.',
-      };
-    }
-
     case 'saspay': {
       const creds = getSasPayCredentials();
       const sessionId = (checkout.providerRef || '').trim();
@@ -1075,10 +619,17 @@ export async function verifyCheckoutWithPlatform(
           if (evt.checkoutId && evt.checkoutId !== checkout.checkoutId) continue;
           if (evt.amountUSD !== undefined && evt.amountUSD + 0.05 < checkout.baseUSD) continue;
           if (isPlatformRefAlreadyUsed('saspay', evt.platformTxId)) continue;
+          const createdAtMs = new Date(checkout.createdAt).getTime();
+          const receivedAtMs = new Date(evt.receivedAt).getTime();
+          const isWithinSessionWindow =
+            Number.isFinite(createdAtMs) &&
+            Number.isFinite(receivedAtMs) &&
+            receivedAtMs + 60_000 >= createdAtMs;
           const hasSpecificCheckoutEmail =
             Boolean(checkout.userEmail) && checkout.userEmail.toLowerCase() !== 'client@thiboost.online';
           const emailMatch =
             !evt.checkoutId &&
+            isWithinSessionWindow &&
             hasSpecificCheckoutEmail &&
             Boolean(evt.payerEmail) &&
             evt.payerEmail!.toLowerCase() === checkout.userEmail.toLowerCase() &&
@@ -1110,6 +661,13 @@ export async function verifyCheckoutWithPlatform(
 }
 
 export function registerVerifiedWebhook(event: VerifiedWebhookEvent): AutoCheckoutRecord | undefined {
+  if (!event.platformTxId || !event.verifiedSignature) {
+    return undefined;
+  }
+  if (isPlatformRefAlreadyUsed(event.provider, event.platformTxId)) {
+    return undefined;
+  }
+
   const primaryKey = `${event.provider}:${event.checkoutId || event.providerRef}`;
   verifiedWebhooks.set(primaryKey, event);
   if (event.providerRef) {
@@ -1127,12 +685,20 @@ export function registerVerifiedWebhook(event: VerifiedWebhookEvent): AutoChecko
     );
   }
 
-  // Strictly refuse crediting via webhook unless redirection occurred and amount matches
-  if (
-    matched &&
-    matched.redirected &&
-    (event.amountUSD === undefined || event.amountUSD + 0.05 >= matched.baseUSD)
-  ) {
+  const hasValidUSD =
+    typeof event.amountUSD === 'number' &&
+    Number.isFinite(event.amountUSD) &&
+    event.amountUSD > 0 &&
+    matched !== undefined &&
+    event.amountUSD + 0.05 >= matched.baseUSD;
+  const hasValidXAF =
+    event.amountXAF === undefined ||
+    (matched !== undefined &&
+      Number.isFinite(event.amountXAF) &&
+      event.amountXAF >= matched.amountXAF * 0.92);
+
+  // Strictly refuse crediting via webhook unless redirection occurred, ref is unused, and amount strictly matches
+  if (matched && matched.redirected && !matched.credited && hasValidUSD && hasValidXAF) {
     matched.platformConfirmed = true;
     matched.platformConfirmedAt = new Date().toISOString();
     matched.platformStatus = 'WEBHOOK_CONFIRMED';

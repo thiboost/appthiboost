@@ -26,8 +26,209 @@ import { Currency, UserAccount } from '../types';
 import { formatCurrency } from '../lib/formatters';
 import { VIPDiscountStatus } from '../lib/loyaltyDiscount';
 import { IconSimMailVault, IconWalletGold, IconEncryptedLock } from './ThiBoostIcons';
+import { PlatformIcon } from './PlatformIcon';
 import { authFetch } from '../lib/authSession';
 import { sanitizeSafeHttpUrl } from '../lib/urlSafety';
+
+const KNOWN_PLATFORM_ICONS = [
+  'tiktok',
+  'instagram',
+  'facebook',
+  'youtube',
+  'snapchat',
+  'whatsapp',
+  'telegram',
+  'spotify',
+  'threads',
+  'twitter',
+  'twitch',
+  'kick',
+  'soundcloud',
+  'audiomack',
+  'linkedin',
+  'discord',
+  'pinterest',
+];
+
+const TelecomBrandIcon: React.FC<{ name: string; className?: string }> = ({
+  name,
+  className = 'w-5 h-5 rounded-[6px] shrink-0',
+}) => {
+  const n = (name || '').toLowerCase();
+
+  for (const plt of KNOWN_PLATFORM_ICONS) {
+    if (n.includes(plt) || (plt === 'twitter' && /\bx\b/.test(n))) {
+      return <PlatformIcon platform={plt} className={className} />;
+    }
+  }
+
+  if (n.includes('gmail')) {
+    return (
+      <svg viewBox="0 0 48 48" className={className} fill="none" aria-label="Gmail">
+        <rect width="48" height="48" rx="12" fill="#FFFFFF" stroke="#E2E8F0" strokeWidth="1.5" />
+        <path d="M10 34V16l14 10.5L38 16v18h-5V25l-9 6.8L15 25v9h-5z" fill="#EA4335" />
+        <path d="M10 16c0-2 2.2-3.1 3.8-1.9L24 21.8 34.2 14.1C35.8 12.9 38 14 38 16v2.2L24 28.7 10 18.2V16z" fill="#C5221F" />
+        <path d="M33 34h5V18.2l-5 3.8V34z" fill="#34A853" />
+        <path d="M10 34h5V22l-5-3.8V34z" fill="#4285F4" />
+      </svg>
+    );
+  }
+
+  if (n.includes('google') || n.includes('g-suite')) {
+    return (
+      <svg viewBox="0 0 48 48" className={className} fill="none" aria-label="Google">
+        <rect width="48" height="48" rx="12" fill="#FFFFFF" stroke="#E2E8F0" strokeWidth="1.5" />
+        <path fill="#4285F4" d="M35.6 24.3c0-.8-.1-1.7-.2-2.5H24v4.7h6.5c-.3 1.5-1.1 2.8-2.4 3.7v3h3.9c2.3-2.1 3.6-5.2 3.6-8.9z" />
+        <path fill="#34A853" d="M24 36c3.2 0 6-1.1 8-2.9l-3.9-3c-1.1.7-2.5 1.2-4.1 1.2-3.1 0-5.8-2.1-6.7-4.9h-4v3.1C15.3 33.4 19.3 36 24 36z" />
+        <path fill="#FBBC05" d="M17.3 26.4c-.2-.7-.4-1.5-.4-2.4s.2-1.7.4-2.4v-3.1h-4c-.8 1.6-1.3 3.5-1.3 5.5s.5 3.9 1.3 5.5l4-3.1z" />
+        <path fill="#EA4335" d="M24 16.7c1.8 0 3.4.6 4.6 1.8l3.4-3.4C29.9 13.1 27.2 12 24 12c-4.7 0-8.7 2.6-10.7 6.5l4 3.1c.9-2.8 3.6-4.9 6.7-4.9z" />
+      </svg>
+    );
+  }
+
+  if (n.includes('paypal')) {
+    return (
+      <svg viewBox="0 0 48 48" className={className} fill="none" aria-label="PayPal">
+        <rect width="48" height="48" rx="12" fill="#003087" />
+        <path d="M17.5 35l3.2-20h8.6c4.2 0 6.8 2 6.2 6.1-.6 4.2-3.4 6.5-7.7 6.5h-4.1l-1.2 7.4h-5z" fill="#0079C1" />
+        <path d="M14.8 32.5l3.2-20h8.6c4.2 0 6.8 2 6.2 6.1-.6 4.2-3.4 6.5-7.7 6.5H21l-1.2 7.4h-5z" fill="#FFFFFF" />
+      </svg>
+    );
+  }
+
+  if (n.includes('apple') || n.includes('icloud')) {
+    return (
+      <svg viewBox="0 0 48 48" className={className} fill="none" aria-label="Apple">
+        <rect width="48" height="48" rx="12" fill="#111827" />
+        <path d="M29.9 25.1c0-2.8 2.3-4.2 2.4-4.3-1.3-1.9-3.4-2.2-4.1-2.2-1.7-.2-3.4 1-4.3 1-.9 0-2.2-1-3.7-1-1.9 0-3.6 1.1-4.6 2.8-2 3.4-.5 8.5 1.4 11.3.9 1.3 2 2.8 3.5 2.8 1.4-.1 1.9-.9 3.6-.9s2.2.9 3.7.9c1.5 0 2.5-1.3 3.4-2.7 1.1-1.6 1.5-3.1 1.5-3.2-.1-.1-2.8-1.1-2.8-4.5zM27.1 16.5c.8-.9 1.3-2.2 1.1-3.5-1.1 0-2.5.7-3.3 1.7-.7.8-1.3 2.1-1.2 3.4 1.3.1 2.6-.7 3.4-1.6z" fill="#FFFFFF" />
+      </svg>
+    );
+  }
+
+  if (n.includes('microsoft') || n.includes('outlook') || n.includes('hotmail') || n.includes('live')) {
+    return (
+      <svg viewBox="0 0 48 48" className={className} fill="none" aria-label="Microsoft">
+        <rect width="48" height="48" rx="12" fill="#F8FAFC" stroke="#E2E8F0" strokeWidth="1.5" />
+        <rect x="11" y="11" width="12" height="12" rx="1.5" fill="#F25022" />
+        <rect x="25" y="11" width="12" height="12" rx="1.5" fill="#7FBA00" />
+        <rect x="11" y="25" width="12" height="12" rx="1.5" fill="#00A4EF" />
+        <rect x="25" y="25" width="12" height="12" rx="1.5" fill="#FFB900" />
+      </svg>
+    );
+  }
+
+  if (n.includes('amazon')) {
+    return (
+      <svg viewBox="0 0 48 48" className={className} fill="none" aria-label="Amazon">
+        <rect width="48" height="48" rx="12" fill="#131921" />
+        <path d="M13 30c6 4.5 15.5 4.5 21.5 0" stroke="#FF9900" strokeWidth="3" strokeLinecap="round" />
+        <path d="M31.5 28.5l4.2.5-1.2 4" stroke="#FF9900" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+        <text x="24" y="25" textAnchor="middle" fill="#FFFFFF" fontSize="18" fontWeight="900" fontFamily="sans-serif">a</text>
+      </svg>
+    );
+  }
+
+  if (n.includes('netflix')) {
+    return (
+      <svg viewBox="0 0 48 48" className={className} fill="none" aria-label="Netflix">
+        <rect width="48" height="48" rx="12" fill="#111111" />
+        <path d="M15 11h5.2l7.6 20V11H33v26h-5.2l-7.6-20v20H15V11z" fill="#E50914" />
+      </svg>
+    );
+  }
+
+  if (n.includes('yahoo')) {
+    return (
+      <svg viewBox="0 0 48 48" className={className} fill="none" aria-label="Yahoo">
+        <rect width="48" height="48" rx="12" fill="#6001D2" />
+        <text x="24" y="31" textAnchor="middle" fill="#FFFFFF" fontSize="22" fontWeight="900" fontFamily="sans-serif">Y!</text>
+      </svg>
+    );
+  }
+
+  if (n.includes('openai') || n.includes('chatgpt')) {
+    return (
+      <svg viewBox="0 0 48 48" className={className} fill="none" aria-label="OpenAI">
+        <rect width="48" height="48" rx="12" fill="#10A37F" />
+        <circle cx="24" cy="24" r="9.5" stroke="#FFFFFF" strokeWidth="2.8" fill="none" />
+        <circle cx="24" cy="24" r="3.5" fill="#FFFFFF" />
+      </svg>
+    );
+  }
+
+  if (n.includes('uber')) {
+    return (
+      <svg viewBox="0 0 48 48" className={className} fill="none" aria-label="Uber">
+        <rect width="48" height="48" rx="12" fill="#000000" />
+        <text x="24" y="29" textAnchor="middle" fill="#FFFFFF" fontSize="14" fontWeight="800" fontFamily="sans-serif">Uber</text>
+      </svg>
+    );
+  }
+
+  if (n.includes('github')) {
+    return (
+      <svg viewBox="0 0 48 48" className={className} fill="none" aria-label="GitHub">
+        <rect width="48" height="48" rx="12" fill="#181717" />
+        <path fill="#FFFFFF" d="M24 10c-7.7 0-14 6.3-14 14 0 6.2 4 11.4 9.6 13.3.7.1 1-.3 1-.7v-2.4c-3.9.8-4.7-1.9-4.7-1.9-.6-1.6-1.6-2-1.6-2-1.3-.9.1-.9.1-.9 1.4.1 2.2 1.5 2.2 1.5 1.3 2.2 3.3 1.5 4.1 1.2.1-.9.5-1.5.9-1.9-3.1-.4-6.4-1.6-6.4-6.9 0-1.5.5-2.8 1.4-3.7-.1-.4-.6-1.8.1-3.7 0 0 1.2-.4 3.9 1.4 1.1-.3 2.3-.5 3.5-.5s2.4.2 3.5.5c2.7-1.8 3.9-1.4 3.9-1.4.8 1.9.3 3.3.1 3.7.9 1 1.4 2.2 1.4 3.7 0 5.4-3.3 6.5-6.4 6.9.5.4 1 1.3 1 2.6v3.9c0 .4.3.8 1 .7 5.6-1.9 9.6-7.1 9.6-13.3 0-7.7-6.3-14-14-14z" />
+      </svg>
+    );
+  }
+
+  if (n.includes('viber')) {
+    return (
+      <svg viewBox="0 0 48 48" className={className} fill="none" aria-label="Viber">
+        <rect width="48" height="48" rx="12" fill="#7360F2" />
+        <path d="M16 14c-2 0-3.5 1.5-3.5 3.5v10c0 2 1.5 3.5 3.5 3.5h2v4l4.5-4H32c2 0 3.5-1.5 3.5-3.5v-10c0-2-1.5-3.5-3.5-3.5H16z" stroke="#FFFFFF" strokeWidth="2.4" fill="none" />
+        <path d="M21 20.5c1.5 3 3.5 4.8 6.5 6" stroke="#FFFFFF" strokeWidth="2.4" strokeLinecap="round" />
+      </svg>
+    );
+  }
+
+  if (n.includes('signal')) {
+    return (
+      <svg viewBox="0 0 48 48" className={className} fill="none" aria-label="Signal">
+        <rect width="48" height="48" rx="12" fill="#3A76F0" />
+        <circle cx="24" cy="24" r="9.5" fill="#FFFFFF" />
+        <circle cx="24" cy="24" r="12.5" stroke="#FFFFFF" strokeWidth="1.8" strokeDasharray="3 3" fill="none" />
+      </svg>
+    );
+  }
+
+  if (n.includes('tinder')) {
+    return (
+      <svg viewBox="0 0 48 48" className={className} fill="none" aria-label="Tinder">
+        <rect width="48" height="48" rx="12" fill="#FE3C72" />
+        <path d="M26 11c2.5 5 8 8.5 8 15a10 10 0 1 1-20 0c0-4 2.5-7 5-9-.5 2.5 1 4 2.5 4 0-4 2-7.5 4.5-10z" fill="#FFFFFF" />
+      </svg>
+    );
+  }
+
+  if (n.includes('binance') || n.includes('crypto') || n.includes('coinbase')) {
+    return (
+      <svg viewBox="0 0 48 48" className={className} fill="none" aria-label={name}>
+        <rect width="48" height="48" rx="12" fill={n.includes('coinbase') ? '#0052FF' : '#F3BA2F'} />
+        <polygon points="24,13 33,24 24,35 15,24" stroke={n.includes('coinbase') ? '#FFFFFF' : '#111827'} strokeWidth="2.8" fill="none" />
+      </svg>
+    );
+  }
+
+  if (n.includes('steam')) {
+    return (
+      <svg viewBox="0 0 48 48" className={className} fill="none" aria-label="Steam">
+        <rect width="48" height="48" rx="12" fill="#171A21" />
+        <circle cx="29" cy="19" r="5" stroke="#FFFFFF" strokeWidth="2.5" fill="none" />
+        <circle cx="19" cy="29" r="4" fill="#FFFFFF" />
+        <line x1="22" y1="26" x2="26" y2="22" stroke="#FFFFFF" strokeWidth="3" />
+      </svg>
+    );
+  }
+
+  return (
+    <div className={`${className} bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-200 flex items-center justify-center`}>
+      <Smartphone className="w-3 h-3" />
+    </div>
+  );
+};
 
 export type TelecomCategory = 'number' | 'esim' | 'email';
 
@@ -109,7 +310,7 @@ interface VirtualTelecomTabProps {
   currentUser: UserAccount | null;
   vipStatus?: VIPDiscountStatus;
   onRequireAuth: () => void;
-  onOpenDeposit: () => void;
+  onOpenDeposit: (missingAmountUSD?: number) => void;
   onPurchaseCompleted: (
     newBalanceUSD: number,
     amountUSD: number,
@@ -485,7 +686,7 @@ export const VirtualTelecomTab: React.FC<VirtualTelecomTabProps> = ({
               country: selectedCountry!.country,
               countryName: selectedCountry!.name,
               acceptHigher,
-              discountMultiplier: vipDiscountPercent === 15 ? 0.85 : 1.0,
+              discountMultiplier: vipDiscountPercent > 0 ? 0.85 : 1.0,
               userId: currentUser.uid,
               userEmail: currentUser.email || currentUser.phoneNumber || undefined,
               customNote: customNote.trim() || undefined,
@@ -493,7 +694,7 @@ export const VirtualTelecomTab: React.FC<VirtualTelecomTabProps> = ({
           : {
               site: selectedSite,
               domain: selectedDomain!.domain,
-              discountMultiplier: vipDiscountPercent === 15 ? 0.85 : 1.0,
+              discountMultiplier: vipDiscountPercent > 0 ? 0.85 : 1.0,
               userId: currentUser.uid,
               userEmail: currentUser.email || currentUser.phoneNumber || undefined,
               customNote: customNote.trim() || undefined,
@@ -591,11 +792,6 @@ export const VirtualTelecomTab: React.FC<VirtualTelecomTabProps> = ({
   const ordersRef = useRef(orders);
   ordersRef.current = orders;
   useEffect(() => {
-    const hasWaiting = orders.some(
-      (o) =>
-        (o.category === 'number' || o.category === 'email') &&
-        (o.status === 'Actif' || o.status === 'En attente API')
-    );
     if (!hasActiveOrWaiting(orders)) return;
 
     const interval = setInterval(() => {
@@ -640,7 +836,7 @@ export const VirtualTelecomTab: React.FC<VirtualTelecomTabProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           userId: currentUser?.uid,
-          discountMultiplier: vipDiscountPercent === 15 ? 0.85 : 1.0,
+          discountMultiplier: vipDiscountPercent > 0 ? 0.85 : 1.0,
         }),
       });
       const data = await res.json().catch(() => null);
@@ -851,8 +1047,11 @@ export const VirtualTelecomTab: React.FC<VirtualTelecomTabProps> = ({
                               : 'bg-slate-50/70 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 hover:border-slate-300 dark:hover:border-slate-600'
                           }`}
                         >
-                          <div className="flex items-center justify-between gap-1 w-full">
-                            <span className="text-xs font-bold truncate">{app.name}</span>
+                          <div className="flex items-center justify-between gap-1.5 w-full">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <TelecomBrandIcon name={`${app.id} ${app.name}`} className="w-5 h-5 rounded-[6px] shrink-0 shadow-2xs" />
+                              <span className="text-xs font-bold truncate">{app.name}</span>
+                            </div>
                             {app.popular && (
                               <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/60 text-amber-700 dark:text-amber-300 shrink-0">
                                 TOP
@@ -979,7 +1178,12 @@ export const VirtualTelecomTab: React.FC<VirtualTelecomTabProps> = ({
                 >
                   1. Site ou application cible pour cet email
                 </label>
-                <div className="relative">
+                <div className="relative flex items-center gap-2">
+                  <TelecomBrandIcon
+                    name={useCustomSiteInput ? customSiteInput : selectedSite}
+                    className="w-7 h-7 rounded-lg shrink-0 shadow-2xs"
+                  />
+                  <div className="relative flex-1 min-w-0">
                   <select
                     id="telecom-email-site-select"
                     value={
@@ -1021,6 +1225,7 @@ export const VirtualTelecomTab: React.FC<VirtualTelecomTabProps> = ({
                     </option>
                   </select>
                   <ChevronDown className="w-4 h-4 text-slate-400 pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2" />
+                  </div>
                 </div>
 
                 {(useCustomSiteInput ||
@@ -1179,7 +1384,7 @@ export const VirtualTelecomTab: React.FC<VirtualTelecomTabProps> = ({
               {currentUser && !hasEnoughBalance ? (
                 <button
                   type="button"
-                  onClick={onOpenDeposit}
+                  onClick={() => onOpenDeposit(Math.max(0, finalPriceUSD - balanceUSD))}
                   className="flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-sm font-bold transition cursor-pointer min-h-[44px] whitespace-nowrap"
                 >
                   <IconWalletGold className="w-4 h-4" />

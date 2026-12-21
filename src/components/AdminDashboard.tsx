@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   ShieldCheck,
   CheckCircle2,
@@ -60,6 +60,8 @@ import {
   getPhoneVariants,
   isSameUserIdentity,
   syncSubAdminRoleEverywhere,
+  isSuperAdminAccount,
+  isSuperAdminIdentity,
 } from '../lib/subAdminUtils';
 import {
   canonicalizeAndDeduplicateTransactions,
@@ -125,7 +127,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     'deposits' | 'daily-revenue' | 'tickets' | 'users' | 'service-restrictions' | 'referral-claims' | 'amarboost' | 'emails' | 'promo-codes'
   >(() => {
     try {
-      const saved = sessionStorage.getItem('thiboost_admin_active_tab');
+      const saved =
+        sessionStorage.getItem('thiboost_admin_active_tab') ||
+        localStorage.getItem('thiboost_admin_active_tab');
       if (
         saved === 'deposits' ||
         saved === 'daily-revenue' ||
@@ -148,10 +152,35 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   useEffect(() => {
     try {
       sessionStorage.setItem('thiboost_admin_active_tab', activeAdminTab);
+      localStorage.setItem('thiboost_admin_active_tab', activeAdminTab);
     } catch {
       // ignore
     }
   }, [activeAdminTab]);
+
+  const [isAdminMenuOpen, setIsAdminMenuOpen] = useState(false);
+  const adminMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!isAdminMenuOpen) return;
+    const handleClickOutside = (event: MouseEvent) => {
+      if (adminMenuRef.current && !adminMenuRef.current.contains(event.target as Node)) {
+        setIsAdminMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsAdminMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isAdminMenuOpen]);
+
   const [transactions, setTransactions] = useState<WalletTransaction[]>([]);
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [usersList, setUsersList] = useState<UserAccount[]>([]);
@@ -160,6 +189,33 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [claimSearch, setClaimSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+
+  const [adminToast, setAdminToast] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+  const showAdminToast = (type: 'success' | 'error' | 'info', text: string) => {
+    setAdminToast({ type, text });
+    if (onShowNotification) {
+      onShowNotification(
+        type === 'error' ? 'error' : type === 'success' ? 'success' : 'info',
+        type === 'error' ? 'Attention' : type === 'success' ? 'Succès' : 'Information',
+        text
+      );
+    }
+    setTimeout(() => {
+      setAdminToast((prev) => (prev?.text === text ? null : prev));
+    }, 5000);
+  };
+
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    danger?: boolean;
+    withPrompt?: boolean;
+    promptPlaceholder?: string;
+    onConfirm: (promptValue?: string) => Promise<void> | void;
+  } | null>(null);
+  const [confirmPromptValue, setConfirmPromptValue] = useState('');
+  const [confirmSubmitting, setConfirmSubmitting] = useState(false);
 
   // Email & Direct Delivery States
   const [resendingEmailId, setResendingEmailId] = useState<string | null>(null);
@@ -176,7 +232,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   });
   const [savingSmtp, setSavingSmtp] = useState(false);
   const [smtpSaveSuccess, setSmtpSaveSuccess] = useState(false);
-  const [testEmailTo, setTestEmailTo] = useState('paulgoliath79@gmail.com');
+  const [testEmailTo, setTestEmailTo] = useState('support@thiboost.online');
   const [sendingTestEmail, setSendingTestEmail] = useState(false);
   const [testEmailResult, setTestEmailResult] = useState<{ success: boolean; message: string; mode?: string } | null>(null);
 
@@ -338,11 +394,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     e.preventDefault();
     const clean = promoCodeInput.trim().toUpperCase();
     if (!clean) {
-      alert('Veuillez spécifier un code promo.');
+      showAdminToast('error', 'Veuillez spécifier un code promo.');
       return;
     }
     if (!promoDiscountInput || promoDiscountInput <= 0) {
-      alert('Le pourcentage de bonus ou réduction doit être supérieur à 0.');
+      showAdminToast('error', 'Le pourcentage de bonus ou réduction doit être supérieur à 0.');
       return;
     }
 
@@ -399,7 +455,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       confetti({ particleCount: 70, spread: 80, origin: { y: 0.6 } });
     } catch (err: any) {
-      alert('Erreur lors de la création du code promo : ' + (err.message || 'Erreur réseau'));
+      showAdminToast('error', 'Erreur lors de la création du code promo : ' + (err.message || 'Erreur réseau'));
     } finally {
       setIsCreatingPromo(false);
     }
@@ -434,35 +490,41 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         );
       }
     } catch (err: any) {
-      alert('Erreur lors de la mise à jour : ' + err.message);
+      showAdminToast('error', 'Erreur lors de la mise à jour : ' + err.message);
     } finally {
       setPromoActionLoadingId(null);
     }
   };
 
   // Delete promo code
-  const handleDeletePromoCode = async (promo: PromoCode) => {
-    if (!confirm(`Confirmez-vous la suppression du code promo "${promo.code}" ?`)) return;
-    setPromoActionLoadingId(promo.id);
-    try {
-      const srvRes = await authFetch(`/api/admin/promo-codes/${promo.id}`, {
-        method: 'DELETE',
-      });
-      if (!srvRes.ok) {
-        const srvErr = await srvRes.json().catch(() => ({}));
-        throw new Error(srvErr?.error || 'Erreur lors de la suppression.');
-      }
-      await deleteDoc(doc(db, 'promo_codes', promo.id)).catch(() => {});
+  const handleDeletePromoCode = (promo: PromoCode) => {
+    setConfirmPromptValue('');
+    setConfirmDialog({
+      title: 'Supprimer le code promo',
+      message: `Confirmez-vous la suppression du code promo "${promo.code}" ?`,
+      confirmLabel: 'Supprimer',
+      danger: true,
+      onConfirm: async () => {
+        setPromoActionLoadingId(promo.id);
+        try {
+          const srvRes = await authFetch(`/api/admin/promo-codes/${promo.id}`, {
+            method: 'DELETE',
+          });
+          if (!srvRes.ok) {
+            const srvErr = await srvRes.json().catch(() => ({}));
+            throw new Error(srvErr?.error || 'Erreur lors de la suppression.');
+          }
+          await deleteDoc(doc(db, 'promo_codes', promo.id)).catch(() => {});
 
-      setPromoCodes((prev) => prev.filter((p) => p.id !== promo.id));
-      if (onShowNotification) {
-        onShowNotification('info', 'Code Promo Supprimé', `Le code promo "${promo.code}" a été retiré.`);
-      }
-    } catch (err: any) {
-      alert('Erreur lors de la suppression : ' + err.message);
-    } finally {
-      setPromoActionLoadingId(null);
-    }
+          setPromoCodes((prev) => prev.filter((p) => p.id !== promo.id));
+          showAdminToast('info', `Le code promo "${promo.code}" a été retiré.`);
+        } catch (err: any) {
+          showAdminToast('error', 'Erreur lors de la suppression : ' + err.message);
+        } finally {
+          setPromoActionLoadingId(null);
+        }
+      },
+    });
   };
 
   const handleCopyPromoCode = (code: string, id: string) => {
@@ -471,9 +533,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setTimeout(() => setCopiedPromoId(null), 2000);
   };
 
-  const isSuperAdmin = Boolean(
-    currentUser.email?.toLowerCase() === 'paulgoliath79@gmail.com'
-  );
+  const isSuperAdmin = isSuperAdminAccount(currentUser);
   const isSubAdmin = !isSuperAdmin && currentUser.role === 'sub_admin';
 
   // Email service initialization and handlers (uses signed auth headers only)
@@ -500,7 +560,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const handleResendReceiptEmail = async (txn: WalletTransaction) => {
     const targetEmail = txn.userEmail;
     if (!targetEmail || !targetEmail.includes('@')) {
-      alert("Cette transaction ne dispose pas d'une adresse email valide.");
+      showAdminToast('error', "Cette transaction ne dispose pas d'une adresse email valide.");
       return;
     }
     setResendingEmailId(txn.id);
@@ -517,7 +577,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setEmailStatusToast(res.message || `Reçu de paiement envoyé avec succès à ${targetEmail} !`);
       setTimeout(() => setEmailStatusToast(null), 6000);
     } catch (err: any) {
-      alert(`Erreur lors de l'envoi de l'email : ${err.message}`);
+      showAdminToast('error', `Erreur lors de l'envoi de l'email : ${err.message}`);
     } finally {
       setResendingEmailId(null);
     }
@@ -543,7 +603,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setSmtpSaveSuccess(true);
       setTimeout(() => setSmtpSaveSuccess(false), 4000);
     } catch (err: any) {
-      alert(`Erreur lors de la sauvegarde SMTP : ${err.message}`);
+      showAdminToast('error', `Erreur lors de la sauvegarde SMTP : ${err.message}`);
     } finally {
       setSavingSmtp(false);
     }
@@ -551,7 +611,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const handleSendTestPaymentEmail = async () => {
     if (!testEmailTo || !testEmailTo.includes('@')) {
-      alert('Veuillez renseigner une adresse email valide.');
+      showAdminToast('error', 'Veuillez renseigner une adresse email valide.');
       return;
     }
     setSendingTestEmail(true);
@@ -766,10 +826,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         if (existingIdx >= 0) {
           const prev = list[existingIdx];
           const isSuper =
-            prev.role === 'admin' ||
-            candidate.role === 'admin' ||
-            prev.email?.toLowerCase() === 'paulgoliath79@gmail.com' ||
-            candidate.email?.toLowerCase() === 'paulgoliath79@gmail.com';
+            isSuperAdminAccount(prev) ||
+            isSuperAdminAccount(candidate);
           const isSub = !isSuper && (prev.role === 'sub_admin' || candidate.role === 'sub_admin');
 
           // Prefer non-synthetic UID (e.g. phone_237... or real Firebase UID over user-...)
@@ -811,7 +869,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             email: u.email || null,
             phoneNumber: phone,
             displayName: u.displayName || u.senderFullName || (phone ? `Membre ${phone}` : 'Utilisateur'),
-            role: u.email?.toLowerCase() === 'paulgoliath79@gmail.com' ? 'admin' : (u.role || 'user'),
+            role: isSuperAdminIdentity({ uid: d.id, phoneNumber: phone }) && u.role === 'admin' ? 'admin' : (u.role === 'sub_admin' ? 'sub_admin' : 'user'),
             walletBalanceUSD: Number(u.walletBalanceUSD || 0),
             createdAt: u.createdAt || new Date().toISOString(),
             referralCode: u.referralCode,
@@ -861,7 +919,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           email: su.email || null,
           phoneNumber: su.phoneNumber || undefined,
           displayName: su.displayName || su.email || su.phoneNumber || 'Utilisateur',
-          role: su.email?.toLowerCase() === 'paulgoliath79@gmail.com' ? 'admin' : (su.role || 'user'),
+          role: isSuperAdminAccount(su) ? 'admin' : (su.role === 'sub_admin' ? 'sub_admin' : 'user'),
           walletBalanceUSD: Number(su.walletBalanceUSD || 0),
           createdAt: su.createdAt || new Date().toISOString(),
           referralCode: su.referralCode,
@@ -893,8 +951,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }
       });
 
-      // Also merge any users detected in transactions who are not yet in the users collection
+      // Only merge users detected in PENDING transactions who are not yet in the users collection
+      // (prevents deleted accounts from reappearing due to old completed/rejected history)
       transactions.forEach((tx) => {
+        if (tx.status !== 'Pending') return;
         const email = tx.userEmail?.trim();
         const phone = tx.phoneNumber?.trim();
         const phoneInfo = getPhoneVariants(phone);
@@ -912,7 +972,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             phoneNumber: phoneInfo.formattedPlus || phone,
             displayName:
               tx.senderFullName || tx.cardholderName || (phone ? `Membre ${phone}` : 'Client ThiBoost'),
-            role: email?.toLowerCase() === 'paulgoliath79@gmail.com' ? 'admin' : 'user',
+            role: isSuperAdminIdentity({ uid, phoneNumber: phoneInfo.formattedPlus || phone }) ? 'admin' : 'user',
             walletBalanceUSD: 0,
             createdAt: tx.date || new Date().toISOString(),
           });
@@ -1117,7 +1177,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       return;
     }
-    if (targetUser.email?.toLowerCase() === 'paulgoliath79@gmail.com') {
+    if (isSuperAdminIdentity(targetUser)) {
       return;
     }
 
@@ -1382,7 +1442,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           markupMultiplier: Number(enumoMarkupInput) || 2.0,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Échec sauvegarde Enumo');
       }
@@ -1407,7 +1467,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           'Content-Type': 'application/json',
         },
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Échec test webhook Enumo');
       }
@@ -1433,8 +1493,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           apiUrl: amarboostUrlInput.trim(),
         }),
       });
-      const data = await res.json();
-      if (data.success && data.connected) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && data.connected) {
         setAmarboostTestResult({
           success: true,
           message: data.message || `Connexion réussie ! Solde: $${data.balance} ${data.currency}`,
@@ -1483,8 +1543,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           apiUrl: amarboostUrlInput.trim(),
         }),
       });
-      const data = await res.json();
-      if (data.success) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
         setAmarboostInfo(data.status);
         if (onShowNotification) {
           onShowNotification('success', 'Configuration Sauvegardée', 'Les accès à la passerelle ont été mis à jour et synchronisés.');
@@ -1509,8 +1569,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const res = await authFetch('/api/amarboost/sync-services', {
         method: 'POST',
       });
-      const data = await res.json();
-      if (data.success) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
         if (onShowNotification) {
           onShowNotification('success', 'Catalogue Synchronisé', `${data.count} services importés avec succès depuis la passerelle.`);
         }
@@ -1538,7 +1598,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const targetAmountUSD = !isNaN(parsedCustom) && parsedCustom > 0 ? parsedCustom : Math.abs(actionTxn.amountUSD);
 
     if (isNaN(targetAmountUSD) || targetAmountUSD <= 0) {
-      alert('Veuillez indiquer un montant valide supérieur à 0 USD.');
+      showAdminToast('error', 'Veuillez indiquer un montant valide supérieur à 0 USD.');
       setProcessingAction(false);
       return;
     }
@@ -1615,7 +1675,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             email: effectiveEmail,
             phoneNumber: actionTxn.phoneNumber || '',
             displayName: actionTxn.senderFullName || 'Client ThiBoost',
-            role: effectiveEmail.toLowerCase() === 'paulgoliath79@gmail.com' ? 'admin' : 'user',
+            role: isSuperAdminIdentity({ uid: targetUserId, phoneNumber: actionTxn.phoneNumber }) ? 'admin' : 'user',
             walletBalanceUSD: targetAmountUSD,
             lastCreditedAt: new Date().toISOString(),
             createdAt: new Date().toISOString(),
@@ -1767,7 +1827,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       // 5. Backend Server API synchronization (updates all correlated IDs and dispatches email)
       try {
         const googleToken = await getAccessToken().catch(() => null);
-        await authFetch('/api/admin/validate-transaction', {
+        const valRes = await authFetch('/api/admin/validate-transaction', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1785,6 +1845,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             googleAccessToken: googleToken || undefined,
           }),
         });
+        if (!valRes.ok) {
+          const valErr = await valRes.json().catch(() => ({}));
+          showAdminToast('error', valErr?.error || `Avertissement serveur (${valRes.status}) lors de la validation.`);
+        }
 
         // Also trigger direct receipt dispatch if email is available and toggle is on
         const receiptEmail = effectiveEmail || actionTxn.userEmail;
@@ -1799,8 +1863,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             status: 'Completed',
           }).catch((emailErr) => console.warn('Payment receipt email dispatch notice:', emailErr));
         }
-      } catch (serverErr) {
+      } catch (serverErr: any) {
         console.warn('Backend validate notice:', serverErr);
+        showAdminToast('error', serverErr?.message || 'Erreur de synchronisation serveur lors de la validation.');
       }
 
       // 6. Remove validated transaction from admin list so it no longer appears in the database / admin views
@@ -1865,7 +1930,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setCustomCreditUSD('');
       setTargetCreditEmail('');
     } catch (e: any) {
-      alert(`Erreur de validation : ${e.message}`);
+      showAdminToast('error', `Erreur de validation : ${e.message}`);
     } finally {
       setProcessingAction(false);
     }
@@ -1876,7 +1941,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!creditModalUser) return;
     const amount = parseFloat(creditModalAmount);
     if (isNaN(amount) || amount <= 0) {
-      alert('Veuillez saisir un montant valide supérieur à 0.');
+      showAdminToast('error', 'Veuillez saisir un montant valide supérieur à 0.');
       return;
     }
 
@@ -2015,7 +2080,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setCreditModalNote('Crédit direct administrateur');
     } catch (err: any) {
       if (!anySuccess) {
-        alert(`Erreur lors du crédit : ${err.message || "Échec de l'opération"}`);
+        showAdminToast('error', `Erreur lors du crédit : ${err.message || "Échec de l'opération"}`);
       }
     } finally {
       setCreditingUser(false);
@@ -2023,18 +2088,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   // Admin delete/reset user balance to 0.00 USD
-  const handleDeleteUserBalance = async (targetUser: UserAccount) => {
+  const handleDeleteUserBalance = (targetUser: UserAccount) => {
     const currentBalance = targetUser.walletBalanceUSD || 0;
     const userLabel = targetUser.displayName || targetUser.email || targetUser.phoneNumber || 'cet utilisateur';
 
-    const confirmed = window.confirm(
-      `⚠️ Confirmez-vous la suppression du solde de ${userLabel} ?\n\n` +
-      `Solde actuel : $${currentBalance.toFixed(2)} USD (${Math.round(currentBalance * 600).toLocaleString()} FCFA)\n` +
-      `Cette action remettra immédiatement le solde du compte à 0.00 USD.`
-    );
-    if (!confirmed) return;
-
-    setDeletingBalanceUid(targetUser.uid);
+    setConfirmPromptValue('');
+    setConfirmDialog({
+      title: 'Réinitialiser le solde',
+      message:
+        `Confirmez-vous la suppression du solde de ${userLabel} ?\n` +
+        `Solde actuel : $${currentBalance.toFixed(2)} USD (${Math.round(currentBalance * 600).toLocaleString()} FCFA). Cette action remettra le solde à 0.00 USD.`,
+      confirmLabel: 'Remettre à 0.00 USD',
+      danger: true,
+      onConfirm: async () => {
+        setDeletingBalanceUid(targetUser.uid);
     try {
       // 1. Reset Firestore user document to 0
       try {
@@ -2108,7 +2175,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       // 4. Server backend sync
       try {
-        await authFetch('/api/admin/reset-user-balance', {
+        const resetRes = await authFetch('/api/admin/reset-user-balance', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -2120,6 +2187,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             reason: `Solde supprimé par ${currentUser.email || 'Admin'}`,
           }),
         });
+        if (!resetRes.ok) {
+          const errData = await resetRes.json().catch(() => ({}));
+          showAdminToast('error', errData?.error || `Avertissement serveur (${resetRes.status}) lors de la réinitialisation.`);
+        }
       } catch (serverErr) {
         console.warn('Backend balance reset notice:', serverErr);
       }
@@ -2151,17 +2222,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
     } catch (err: any) {
       console.error('Failed to reset user balance:', err);
-      alert(`Erreur lors de la suppression du solde : ${err.message}`);
+      showAdminToast('error', `Erreur lors de la suppression du solde : ${err.message}`);
     } finally {
       setDeletingBalanceUid(null);
     }
+      },
+    });
   };
 
   // Admin create user function (rejects ANY duplicate phone across all format variants)
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!createUserName.trim() || !createUserContact.trim()) {
-      alert('Veuillez renseigner le nom et le contact (email ou numéro de téléphone).');
+      showAdminToast('error', 'Veuillez renseigner le nom et le contact (email ou numéro de téléphone).');
       return;
     }
     setCreatingUser(true);
@@ -2190,31 +2263,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           throw new Error('Ce numéro de téléphone est déjà attribué à un utilisateur existant.');
         }
 
-        for (const variant of phoneInfo.allDigitVariants) {
-          try {
-            const rSnap = await getDoc(doc(db, 'phone_registry', variant));
-            if (rSnap.exists()) {
-              throw new Error('Ce numéro de téléphone est déjà enregistré sur la plateforme.');
-            }
-          } catch (err: any) {
-            if (err?.message?.includes('déjà')) throw err;
-          }
-          try {
-            const pSnap = await getDoc(doc(db, 'phone_accounts', variant));
-            if (pSnap.exists()) {
-              throw new Error('Ce numéro de téléphone possède déjà un compte existant.');
-            }
-          } catch (err: any) {
-            if (err?.message?.includes('déjà')) throw err;
-          }
-          try {
-            const uSnap = await getDoc(doc(db, 'users', `phone_${variant}`));
-            if (uSnap.exists()) {
-              throw new Error('Ce numéro de téléphone possède déjà un compte utilisateur existant.');
-            }
-          } catch (err: any) {
-            if (err?.message?.includes('déjà')) throw err;
-          }
+        const dupChecks = await Promise.all(
+          phoneInfo.allDigitVariants.slice(0, 6).map(async (variant) => {
+            const [pRes, uRes] = await Promise.allSettled([
+              getDoc(doc(db, 'phone_accounts', variant)),
+              getDoc(doc(db, 'users', `phone_${variant}`)),
+            ]);
+            if (pRes.status === 'fulfilled' && pRes.value.exists()) return true;
+            if (uRes.status === 'fulfilled' && uRes.value.exists()) return true;
+            return false;
+          })
+        );
+        if (dupChecks.some(Boolean)) {
+          throw new Error('Ce numéro de téléphone possède déjà un compte utilisateur existant.');
         }
       }
 
@@ -2316,130 +2377,214 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setCreateUserRole('user');
       setIsCreateUserModalOpen(false);
     } catch (err: any) {
-      alert(`Erreur lors de la création : ${err.message}`);
+      showAdminToast('error', `Erreur lors de la création : ${err.message}`);
     } finally {
       setCreatingUser(false);
     }
   };
 
   // Admin delete single user function
-  const handleDeleteUser = async (targetUser: UserAccount) => {
-    if (targetUser.email?.toLowerCase() === 'paulgoliath79@gmail.com') {
-      alert('Action interdite : Le compte Administrateur Principal (paulgoliath79@gmail.com) est protégé et ne peut pas être supprimé.');
+  const handleDeleteUser = (targetUser: UserAccount) => {
+    if (isSuperAdminIdentity(targetUser)) {
+      showAdminToast('error', 'Action interdite : Le compte Administrateur Principal (+237 681 356 639) est protégé et ne peut pas être supprimé.');
       return;
     }
     const label = targetUser.displayName || targetUser.email || targetUser.phoneNumber || targetUser.uid;
-    const confirmed = window.confirm(
-      `⚠️ Confirmez-vous la suppression DÉFINITIVE du compte de ${label} ?\n\n` +
-      `Toutes ses données, accès et soldes seront effacés de la plateforme.`
-    );
-    if (!confirmed) return;
+    setConfirmPromptValue('');
+    setConfirmDialog({
+      title: 'Supprimer le compte utilisateur',
+      message: `Confirmez-vous la suppression DÉFINITIVE du compte de ${label} ? Toutes ses données, accès et soldes seront effacés.`,
+      confirmLabel: 'Supprimer définitivement',
+      danger: true,
+      onConfirm: async () => {
+        setDeletingUserUid(targetUser.uid);
+        try {
+          const phoneInfo = getPhoneVariants(
+            targetUser.phoneNumber || (targetUser.uid.startsWith('phone_') ? targetUser.uid : '')
+          );
+          const candidateUids = new Set<string>([targetUser.uid]);
+          usersList.forEach((u) => {
+            if (!isSuperAdminIdentity(u) && isSameUserIdentity(u, targetUser)) {
+              candidateUids.add(u.uid);
+            }
+          });
+          phoneInfo.allDigitVariants.forEach((variant) => {
+            candidateUids.add(`phone_${variant}`);
+          });
 
-    setDeletingUserUid(targetUser.uid);
-    try {
-      // 1. Delete from Firestore users
-      await deleteDoc(doc(db, 'users', targetUser.uid)).catch(() => {});
+          // 1. Delete all matching docs from Firestore in parallel (avoids sequential hangs)
+          const deleteTasks: Promise<void>[] = [];
+          candidateUids.forEach((uid) => {
+            deleteTasks.push(deleteDoc(doc(db, 'users', uid)));
+          });
+          phoneInfo.allDigitVariants.forEach((variant) => {
+            deleteTasks.push(deleteDoc(doc(db, 'phone_accounts', variant)));
+            deleteTasks.push(deleteDoc(doc(db, 'phone_registry', variant)));
+          });
 
-      // 2. If phone, delete from phone_accounts & phone_registry
-      const phoneInfo = getPhoneVariants(targetUser.phoneNumber || (targetUser.uid.startsWith('phone_') ? targetUser.uid : ''));
-      for (const variant of phoneInfo.allDigitVariants) {
-        await deleteDoc(doc(db, 'phone_accounts', variant)).catch(() => {});
-        await deleteDoc(doc(db, 'phone_registry', variant)).catch(() => {});
-      }
+          const [fsResults, serverRes] = await Promise.all([
+            Promise.allSettled(deleteTasks),
+            authFetch('/api/admin/users/delete', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                uid: targetUser.uid,
+                candidateUids: Array.from(candidateUids),
+                email: targetUser.email,
+                phoneNumber: targetUser.phoneNumber,
+              }),
+            })
+              .then(async (r) => ({ ok: r.ok, status: r.status, data: await r.json().catch(() => null) }))
+              .catch((err) => ({ ok: false, status: 0, data: { error: err?.message || 'Erreur réseau serveur' } })),
+          ]);
 
-      // 3. Delete from backend server
-      await authFetch('/api/admin/users/delete', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          uid: targetUser.uid,
-          email: targetUser.email,
-          phoneNumber: targetUser.phoneNumber,
-        }),
-      }).catch(() => {});
+          const permissionErrors = fsResults.filter(
+            (r): r is PromiseRejectedResult =>
+              r.status === 'rejected' &&
+              (String(r.reason?.code || '').includes('permission-denied') ||
+                String(r.reason?.message || '').toLowerCase().includes('missing or insufficient permissions'))
+          );
 
-      // 4. Update local state
-      setUsersList((prev) => prev.filter((u) => !isSameUserIdentity(u, targetUser)));
+          const otherFsErrors = fsResults.filter(
+            (r): r is PromiseRejectedResult => r.status === 'rejected' && !permissionErrors.includes(r)
+          );
 
-      if (onShowNotification) {
-        onShowNotification(
-          'info',
-          'Compte Supprimé',
-          `Le compte de ${label} a été supprimé définitivement.`
-        );
-      }
-    } catch (err: any) {
-      alert(`Erreur lors de la suppression : ${err.message}`);
-    } finally {
-      setDeletingUserUid(null);
-    }
+          if (!serverRes.ok && permissionErrors.length > 0) {
+            showAdminToast(
+              'error',
+              serverRes.data?.error ||
+                'Suppression refusée : reconnectez-vous avec le compte Administrateur Principal (+237 681 356 639) puis réessayez.'
+            );
+            return;
+          }
+
+          if (permissionErrors.length > 0 || serverRes.data?.firestoreDenied) {
+            showAdminToast(
+              'error',
+              'Firestore a refusé la suppression (permissions insuffisantes). Vérifiez la session administrateur principale (+237 681 356 639).'
+            );
+            return;
+          }
+
+          if (!serverRes.ok) {
+            showAdminToast(
+              'error',
+              serverRes.data?.error || `Erreur serveur (${serverRes.status}) lors de la suppression.`
+            );
+            return;
+          }
+
+          if (otherFsErrors.length === deleteTasks.length && deleteTasks.length > 0) {
+            showAdminToast(
+              'error',
+              'Impossible de joindre Firestore pour supprimer ce compte (connexion hors-ligne). Réessayez dans un instant.'
+            );
+            return;
+          }
+
+          // 2. Update local state only after deletion actually succeeded
+          setUsersList((prev) => prev.filter((u) => !isSameUserIdentity(u, targetUser)));
+          showAdminToast('success', `Le compte de ${label} a été supprimé définitivement.`);
+        } catch (err: any) {
+          showAdminToast('error', `Erreur lors de la suppression : ${err.message}`);
+        } finally {
+          setDeletingUserUid(null);
+        }
+      },
+    });
   };
 
-  // Admin mass purge all users function (Strictly preserves paulgoliath79@gmail.com)
-  const handleClearAllUsers = async () => {
+  // Admin mass purge all users function (Strictly preserves 681356639)
+  const handleClearAllUsers = () => {
     if (!isSuperAdmin) {
-      alert('Seul le compte Administrateur Principal (paulgoliath79@gmail.com) peut exécuter cette action.');
+      showAdminToast('error', 'Seul le compte Administrateur Principal (+237 681 356 639) peut exécuter cette action.');
       return;
     }
-    const confirmed = window.confirm(
-      `⚠️ ATTENTION : Êtes-vous ABSOLUMENT certain de vouloir VIDER toute la liste des utilisateurs ?\n\n` +
-      `• Tous les comptes clients et comptes de test seront supprimés de la base de données.\n` +
-      `• Votre compte Administrateur Principal (paulgoliath79@gmail.com) sera STRICTEMENT préservé et sécurisé.\n\n` +
-      `Confirmez-vous cette purge ?`
-    );
-    if (!confirmed) return;
+    setConfirmPromptValue('');
+    setConfirmDialog({
+      title: 'Vider la base utilisateurs',
+      message:
+        'Êtes-vous certain de vouloir supprimer tous les comptes clients et de test ? Votre compte Administrateur Principal (+237 681 356 639) sera strictement préservé.',
+      confirmLabel: 'Confirmer la purge',
+      danger: true,
+      onConfirm: async () => {
+        setClearingAllUsers(true);
+        try {
+          const [snapUsers, snapPhones, snapRegistry] = await Promise.all([
+            getDocs(collection(db, 'users')).catch(() => null),
+            getDocs(collection(db, 'phone_accounts')).catch(() => null),
+            getDocs(collection(db, 'phone_registry')).catch(() => null),
+          ]);
 
-    setClearingAllUsers(true);
-    try {
-      // 1. Delete all non-admin user documents in Firestore
-      const snapUsers = await getDocs(collection(db, 'users')).catch(() => null);
-      if (snapUsers) {
-        for (const d of snapUsers.docs) {
-          const uData = d.data();
-          if (uData.email?.toLowerCase() !== 'paulgoliath79@gmail.com') {
-            await deleteDoc(doc(db, 'users', d.id)).catch(() => {});
+          const deleteTasks: Promise<void>[] = [];
+          if (snapUsers) {
+            snapUsers.docs.forEach((d) => {
+              const uData = d.data();
+              if (!isSuperAdminIdentity({ uid: d.id, phoneNumber: uData.phoneNumber })) {
+                deleteTasks.push(deleteDoc(doc(db, 'users', d.id)));
+              }
+            });
           }
-        }
-      }
-
-      // 2. Delete all phone_accounts in Firestore
-      const snapPhones = await getDocs(collection(db, 'phone_accounts')).catch(() => null);
-      if (snapPhones) {
-        for (const pd of snapPhones.docs) {
-          const pData = pd.data();
-          if (pData.email?.toLowerCase() !== 'paulgoliath79@gmail.com') {
-            await deleteDoc(doc(db, 'phone_accounts', pd.id)).catch(() => {});
+          if (snapPhones) {
+            snapPhones.docs.forEach((pd) => {
+              const pData = pd.data();
+              if (!isSuperAdminIdentity({ uid: `phone_${pd.id}`, phoneNumber: pData.phoneNumber || pd.id })) {
+                deleteTasks.push(deleteDoc(doc(db, 'phone_accounts', pd.id)));
+              }
+            });
           }
+          if (snapRegistry) {
+            snapRegistry.docs.forEach((rd) => {
+              deleteTasks.push(deleteDoc(doc(db, 'phone_registry', rd.id)));
+            });
+          }
+
+          const [fsResults, serverRes] = await Promise.all([
+            Promise.allSettled(deleteTasks),
+            authFetch('/api/admin/users/clear-all', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+              },
+            })
+              .then(async (r) => ({ ok: r.ok, status: r.status, data: await r.json().catch(() => null) }))
+              .catch((err) => ({ ok: false, status: 0, data: { error: err?.message || 'Erreur réseau serveur' } })),
+          ]);
+
+          const hasPermError = fsResults.some(
+            (r) =>
+              r.status === 'rejected' &&
+              (String(r.reason?.code || '').includes('permission-denied') ||
+                String(r.reason?.message || '').toLowerCase().includes('missing or insufficient permissions'))
+          );
+
+          if (!serverRes.ok) {
+            showAdminToast('error', serverRes.data?.error || 'Erreur lors de la purge serveur.');
+            return;
+          }
+
+          if (hasPermError) {
+            showAdminToast(
+              'error',
+              'Purge partielle : Firestore a refusé la suppression. Vérifiez la session Administrateur Principal (+237 681 356 639).'
+            );
+            return;
+          }
+
+          setUsersList((prev) =>
+            prev.filter((u) => isSuperAdminIdentity(u))
+          );
+
+          showAdminToast('success', 'Tous les comptes utilisateurs ont été purgés avec succès. Votre compte principal est sécurisé.');
+        } catch (err: any) {
+          showAdminToast('error', `Erreur lors de la purge : ${err.message}`);
+        } finally {
+          setClearingAllUsers(false);
         }
-      }
-
-      // 3. Clear on backend server
-      await authFetch('/api/admin/users/clear-all', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      }).catch(() => {});
-
-      // 4. Update local state
-      setUsersList((prev) =>
-        prev.filter((u) => u.email?.toLowerCase() === 'paulgoliath79@gmail.com')
-      );
-
-      if (onShowNotification) {
-        onShowNotification(
-          'success',
-          'Base Utilisateurs Vidée 🧹',
-          'Tous les comptes utilisateurs ont été purgés avec succès. Votre compte principal est sécurisé.'
-        );
-      }
-    } catch (err: any) {
-      alert(`Erreur lors de la purge : ${err.message}`);
-    } finally {
-      setClearingAllUsers(false);
-    }
+      },
+    });
   };
 
   // Rejection handler
@@ -2485,7 +2630,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
 
       // 2. Server sync (updates all correlated IDs)
-      await authFetch('/api/admin/reject-transaction', {
+      const rejRes = await authFetch('/api/admin/reject-transaction', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -2497,6 +2642,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           reason: adminNote || 'Paiement non reçu ou référence introuvable',
         }),
       });
+      if (!rejRes.ok) {
+        const rejErr = await rejRes.json().catch(() => ({}));
+        throw new Error(rejErr?.error || `Échec serveur (${rejRes.status}) lors du rejet.`);
+      }
 
       // Remove rejected transaction from admin list
       setTransactions((prev) =>
@@ -2522,7 +2671,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setActionType(null);
       setAdminNote('');
     } catch (e: any) {
-      alert(`Erreur lors du rejet : ${e.message}`);
+      showAdminToast('error', `Erreur lors du rejet : ${e.message}`);
     } finally {
       setProcessingAction(false);
     }
@@ -2540,13 +2689,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
 
       // Update on server
-      await authFetch(`/api/admin/tickets/${ticketId}/status`, {
+      const statusRes = await authFetch(`/api/admin/tickets/${ticketId}/status`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ status: newStatus }),
       });
+      if (!statusRes.ok) {
+        const stErr = await statusRes.json().catch(() => ({}));
+        throw new Error(stErr?.error || `Échec de mise à jour serveur (${statusRes.status}).`);
+      }
 
       setTickets((prev) =>
         prev.map((t) => (t.id === ticketId ? { ...t, status: newStatus } : t))
@@ -2555,7 +2708,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setSelectedTicket((prev) => (prev ? { ...prev, status: newStatus } : null));
       }
     } catch (err: any) {
-      alert(`Erreur de mise à jour du ticket : ${err.message}`);
+      showAdminToast('error', `Erreur de mise à jour du ticket : ${err.message}`);
     }
   };
 
@@ -2588,7 +2741,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
 
       // 2. Update Server
-      await authFetch(`/api/admin/tickets/${selectedTicket.id}/reply`, {
+      const replyRes = await authFetch(`/api/admin/tickets/${selectedTicket.id}/reply`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -2598,6 +2751,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           authorName: currentUser.displayName || 'Support ThiBoost Officiel',
         }),
       });
+      if (!replyRes.ok) {
+        const rErr = await replyRes.json().catch(() => ({}));
+        throw new Error(rErr?.error || `Échec d'envoi serveur (${replyRes.status}).`);
+      }
 
       const updated = {
         ...selectedTicket,
@@ -2608,7 +2765,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setTickets((prev) => prev.map((t) => (t.id === selectedTicket.id ? updated : t)));
       setAdminReplyText('');
     } catch (err: any) {
-      alert(`Erreur d'envoi de la réponse : ${err.message}`);
+      showAdminToast('error', `Erreur d'envoi de la réponse : ${err.message}`);
     } finally {
       setSendingReply(false);
     }
@@ -2845,86 +3002,106 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     document.body.removeChild(link);
   };
 
-  const handleValidateReferralClaim = async (claim: ReferralWithdrawalRequest) => {
-    if (
-      !window.confirm(
-        `Confirmer le paiement de ${claim.amountXAF.toLocaleString('fr-FR')} FCFA par ${claim.paymentMethod.replace(
-          '_',
-          ' '
-        ).toUpperCase()} au numéro ${claim.phoneNumber} (${claim.recipientName}) ?`
-      )
-    ) {
-      return;
-    }
+  const handleValidateReferralClaim = (claim: ReferralWithdrawalRequest) => {
+    setConfirmPromptValue('');
+    setConfirmDialog({
+      title: 'Confirmer le paiement parrainage',
+      message: `Confirmer le paiement de ${claim.amountXAF.toLocaleString('fr-FR')} FCFA par ${claim.paymentMethod
+        .replace('_', ' ')
+        .toUpperCase()} au numéro ${claim.phoneNumber} (${claim.recipientName}) ?`,
+      confirmLabel: 'Valider le paiement',
+      danger: false,
+      onConfirm: async () => {
+        try {
+          await updateDoc(doc(db, 'referral_withdrawals', claim.id), {
+            status: 'Completed',
+            processedAt: new Date().toISOString(),
+            processedBy: currentUser.email || 'Admin',
+          });
 
-    try {
-      await updateDoc(doc(db, 'referral_withdrawals', claim.id), {
-        status: 'Completed',
-        processedAt: new Date().toISOString(),
-        processedBy: currentUser.email || 'Admin',
-      });
+          // Update in user document
+          if (claim.userId) {
+            const userRef = doc(db, 'users', claim.userId);
+            const userSnap = await getDoc(userRef);
+            if (userSnap.exists()) {
+              const uData = userSnap.data();
+              const wds = Array.isArray(uData.referralWithdrawals) ? uData.referralWithdrawals : [];
+              const updatedWds = wds.map((w: any) =>
+                w.id === claim.id ? { ...w, status: 'Completed', processedAt: new Date().toISOString() } : w
+              );
+              await updateDoc(userRef, { referralWithdrawals: updatedWds });
+            }
+          }
 
-      // Update in user document
-      if (claim.userId) {
-        const userRef = doc(db, 'users', claim.userId);
-        const userSnap = await getDoc(userRef);
-        if (userSnap.exists()) {
-          const uData = userSnap.data();
-          const wds = Array.isArray(uData.referralWithdrawals) ? uData.referralWithdrawals : [];
-          const updatedWds = wds.map((w: any) =>
-            w.id === claim.id ? { ...w, status: 'Completed', processedAt: new Date().toISOString() } : w
-          );
-          await updateDoc(userRef, { referralWithdrawals: updatedWds });
+          const refRes = await authFetch(`/api/admin/referral-withdrawals/${claim.id}/update-status`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ status: 'Completed' }),
+          });
+          if (!refRes.ok) {
+            const refErr = await refRes.json().catch(() => ({}));
+            throw new Error(refErr?.error || `Échec de validation serveur (${refRes.status}).`);
+          }
+
+          showAdminToast('success', `Paiement de ${claim.amountXAF.toLocaleString('fr-FR')} FCFA validé avec succès !`);
+        } catch (err: any) {
+          showAdminToast('error', `Erreur lors de la validation : ${err.message}`);
         }
-      }
-
-      authFetch(`/api/admin/referral-withdrawals/${claim.id}/update-status`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ status: 'Completed' }),
-      }).catch(() => {});
-
-      alert(`Paiement de ${claim.amountXAF.toLocaleString('fr-FR')} FCFA validé avec succès !`);
-    } catch (err: any) {
-      alert(`Erreur lors de la validation : ${err.message}`);
-    }
+      },
+    });
   };
 
-  const handleRejectReferralClaim = async (claim: ReferralWithdrawalRequest) => {
-    const reason = window.prompt("Motif du rejet (ex: numéro erroné, compte non joignable) :");
-    if (reason === null) return;
+  const handleRejectReferralClaim = (claim: ReferralWithdrawalRequest) => {
+    setConfirmPromptValue('');
+    setConfirmDialog({
+      title: 'Rejeter la demande de retrait',
+      message: `Le solde de ${claim.amountXAF.toLocaleString('fr-FR')} FCFA sera remboursé sur le compte parrain.`,
+      confirmLabel: 'Rejeter & Rembourser',
+      danger: true,
+      withPrompt: true,
+      promptPlaceholder: 'Motif du rejet (ex: numéro erroné, compte non joignable)',
+      onConfirm: async (reason) => {
+        try {
+          const cleanReason = reason?.trim() || 'Rejeté par l’administration';
+          await updateDoc(doc(db, 'referral_withdrawals', claim.id), {
+            status: 'Rejected',
+            adminNote: cleanReason,
+            processedAt: new Date().toISOString(),
+            processedBy: currentUser.email || 'Admin',
+          });
 
-    try {
-      await updateDoc(doc(db, 'referral_withdrawals', claim.id), {
-        status: 'Rejected',
-        adminNote: reason || 'Rejeté par l’administration',
-        processedAt: new Date().toISOString(),
-        processedBy: currentUser.email || 'Admin',
-      });
+          // Restore user's withdrawable balance
+          if (claim.userId) {
+            const userRef = doc(db, 'users', claim.userId);
+            await updateDoc(userRef, {
+              referralWithdrawableUSD: increment(claim.amountUSD),
+              referralTotalWithdrawnUSD: increment(-claim.amountUSD),
+            });
+          }
 
-      // Restore user's withdrawable balance
-      if (claim.userId) {
-        const userRef = doc(db, 'users', claim.userId);
-        await updateDoc(userRef, {
-          referralWithdrawableUSD: increment(claim.amountUSD),
-          referralTotalWithdrawnUSD: increment(-claim.amountUSD),
-        });
-      }
+          const rejRefRes = await authFetch(`/api/admin/referral-withdrawals/${claim.id}/update-status`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ status: 'Rejected', adminNote: cleanReason }),
+          });
+          if (!rejRefRes.ok) {
+            const rejRefErr = await rejRefRes.json().catch(() => ({}));
+            throw new Error(rejRefErr?.error || `Échec du rejet serveur (${rejRefRes.status}).`);
+          }
 
-      authFetch(`/api/admin/referral-withdrawals/${claim.id}/update-status`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ status: 'Rejected', adminNote: reason }),
-      }).catch(() => {});
-
-      alert(`Demande rejetée. Le solde de ${claim.amountXAF.toLocaleString('fr-FR')} FCFA a été remboursé sur le compte parrain.`);
-    } catch (err: any) {
-      alert(`Erreur lors du rejet : ${err.message}`);
-    }
+          showAdminToast(
+            'info',
+            `Demande rejetée. Le solde de ${claim.amountXAF.toLocaleString('fr-FR')} FCFA a été remboursé sur le compte parrain.`
+          );
+        } catch (err: any) {
+          showAdminToast('error', `Erreur lors du rejet : ${err.message}`);
+        }
+      },
+    });
   };
 
   return (
@@ -3100,9 +3277,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="grid grid-cols-2 gap-1.5 text-[10px] font-bold">
                 {[
                   { key: 'saspay', label: 'thiboostPay' },
-                  { key: 'stripe', label: 'Stripe' },
-                  { key: 'fapshi', label: 'Fapshi' },
-                  { key: 'telecom', label: 'Télécom API' },
+                  { key: 'amarboost', label: 'AmarBoost SMM' },
+                  { key: 'ikeepay', label: 'IkeePay Cartes' },
+                  { key: 'telecom', label: 'Enumo Télécom' },
                   { key: 'gemini', label: 'Gemini AI' },
                   { key: 'smtp', label: 'Email SMTP' },
                 ].map((gw) => {
@@ -3127,194 +3304,282 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       </div>
 
-      {/* Navigation Sub-Tabs */}
-      <div className="flex border-b border-slate-200 gap-2 pb-2 overflow-x-auto no-scrollbar">
-        <button
-          id="admin-tab-deposits"
-          onClick={() => setActiveAdminTab('deposits')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition cursor-pointer whitespace-nowrap ${
-            activeAdminTab === 'deposits'
-              ? 'bg-indigo-600 text-white shadow-md'
-              : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <CreditCard className="w-4 h-4" />
-          <span>Validation Recharges (Trésorerie)</span>
-          {pendingCount > 0 && (
-            <span className="bg-amber-400 text-amber-950 font-black px-2 py-0.5 rounded-full text-[10px]">
-              {pendingCount}
-            </span>
-          )}
-        </button>
+      {/* Navigation Dropdown Menu */}
+      {(() => {
+        const restrictedUsersCount = usersList.filter(
+          (u) => Array.isArray(u.restrictedServiceIds) && u.restrictedServiceIds.length > 0
+        ).length;
+        const pendingReferralCount = referralClaims.filter((c) => c.status === 'Pending').length;
+        const activePromosCount = promoCodes.filter((p) => p.isActive).length;
 
-        {isSuperAdmin && (
-          <button
-            id="admin-tab-daily-revenue"
-            onClick={() => setActiveAdminTab('daily-revenue')}
-            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition cursor-pointer whitespace-nowrap ${
-              activeAdminTab === 'daily-revenue'
-                ? 'bg-emerald-600 text-white shadow-md'
-                : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-            }`}
-          >
-            <BarChart3 className="w-4 h-4 text-emerald-400" />
-            <span>Revenus Quotidiens 📊</span>
-            <span
-              className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
-                activeAdminTab === 'daily-revenue'
-                  ? 'bg-emerald-800 text-emerald-100'
-                  : 'bg-emerald-100 text-emerald-800'
-              }`}
-            >
-              {todayRevenueFCFA > 0
-                ? `${todayRevenueFCFA.toLocaleString()} FCFA`
-                : `${dailyRevenueData.length} jrs`}
-            </span>
-          </button>
-        )}
-
-        <button
-          id="admin-tab-tickets"
-          onClick={() => setActiveAdminTab('tickets')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition cursor-pointer whitespace-nowrap ${
-            activeAdminTab === 'tickets'
-              ? 'bg-indigo-600 text-white shadow-md'
-              : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <MessageSquare className="w-4 h-4" />
-          <span>Gestion Support & Tickets 24/7</span>
-          {openTicketsCount > 0 && (
-            <span className="bg-rose-500 text-white font-black px-2 py-0.5 rounded-full text-[10px]">
-              {openTicketsCount}
-            </span>
-          )}
-        </button>
-
-        <button
-          id="admin-tab-users"
-          onClick={() => setActiveAdminTab('users')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition cursor-pointer whitespace-nowrap ${
-            activeAdminTab === 'users'
-              ? 'bg-indigo-600 text-white shadow-md'
-              : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <Users className="w-4 h-4" />
-          <span>{isSuperAdmin ? 'Utilisateurs, VIP & Admins Adjoints' : 'Utilisateurs & Validation VIP'}</span>
-          <span className="text-[11px] opacity-75">({usersList.length})</span>
-        </button>
-
-        <button
-          id="admin-tab-service-restrictions"
-          onClick={() => setActiveAdminTab('service-restrictions')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition cursor-pointer whitespace-nowrap ${
-            activeAdminTab === 'service-restrictions'
-              ? 'bg-rose-600 text-white shadow-md'
-              : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <Ban className="w-4 h-4 text-rose-500 group-hover:text-white" />
-          <span>Restrictions de Services 🔒</span>
-          {usersList.some((u) => Array.isArray(u.restrictedServiceIds) && u.restrictedServiceIds.length > 0) && (
-            <span
-              className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
-                activeAdminTab === 'service-restrictions'
-                  ? 'bg-rose-800 text-rose-100'
-                  : 'bg-rose-100 text-rose-800'
-              }`}
-            >
-              {usersList.filter((u) => Array.isArray(u.restrictedServiceIds) && u.restrictedServiceIds.length > 0).length} restreints
-            </span>
-          )}
-        </button>
-
-        <button
-          id="admin-tab-referral-claims"
-          onClick={() => setActiveAdminTab('referral-claims')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition cursor-pointer whitespace-nowrap ${
-            activeAdminTab === 'referral-claims'
-              ? 'bg-emerald-600 text-white shadow-md'
-              : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <Gift className="w-4 h-4 text-emerald-500" />
-          <span>Retraits Parrainage</span>
-          {referralClaims.filter((c) => c.status === 'Pending').length > 0 ? (
-            <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-400 text-slate-950">
-              {referralClaims.filter((c) => c.status === 'Pending').length} en attente
-            </span>
-          ) : (
-            <span className="text-[11px] opacity-75">({referralClaims.length})</span>
-          )}
-        </button>
-
-        <button
-          id="admin-tab-promo-codes"
-          onClick={() => setActiveAdminTab('promo-codes')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition cursor-pointer whitespace-nowrap ${
-            activeAdminTab === 'promo-codes'
-              ? 'bg-gradient-to-r from-amber-600 to-orange-600 text-white shadow-md'
-              : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <Tag className="w-4 h-4 text-amber-500" />
-          <span>Codes Promo 🏷️</span>
-          {promoCodes.filter((p) => p.isActive).length > 0 && (
-            <span
-              className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
-                activeAdminTab === 'promo-codes'
-                  ? 'bg-amber-900 text-amber-100'
-                  : 'bg-amber-100 text-amber-800'
-              }`}
-            >
-              {promoCodes.filter((p) => p.isActive).length} actifs
-            </span>
-          )}
-        </button>
-
-        {isSuperAdmin && (
-          <>
-            <button
-              id="admin-tab-amarboost"
-              onClick={() => setActiveAdminTab('amarboost')}
-              className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition cursor-pointer whitespace-nowrap ${
-                activeAdminTab === 'amarboost'
-                  ? 'bg-indigo-600 text-white shadow-md'
-                  : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-              }`}
-            >
-              <Server className="w-4 h-4" />
-              <span>Passerelle Moteur API</span>
-              <span
-                className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
-                  amarboostInfo?.connected
+        const adminNavItems: Array<{
+          id: typeof activeAdminTab;
+          label: string;
+          icon: React.ElementType;
+          iconWrapClass: string;
+          iconClass: string;
+          badgeText?: string;
+          badgeClass?: string;
+        }> = [
+          {
+            id: 'deposits',
+            label: 'Validation Recharges (Trésorerie)',
+            icon: CreditCard,
+            iconWrapClass: 'bg-indigo-50 text-indigo-600 border-indigo-200',
+            iconClass: 'text-indigo-600',
+            badgeText: pendingCount > 0 ? `${pendingCount}` : undefined,
+            badgeClass: 'bg-amber-400 text-amber-950',
+          },
+          ...(isSuperAdmin
+            ? [
+                {
+                  id: 'daily-revenue' as const,
+                  label: 'Revenus Quotidiens',
+                  icon: BarChart3,
+                  iconWrapClass: 'bg-emerald-50 text-emerald-600 border-emerald-200',
+                  iconClass: 'text-emerald-600',
+                  badgeText:
+                    todayRevenueFCFA > 0
+                      ? `${todayRevenueFCFA.toLocaleString()} FCFA`
+                      : `${dailyRevenueData.length} jrs`,
+                  badgeClass: 'bg-emerald-100 text-emerald-800',
+                },
+              ]
+            : []),
+          {
+            id: 'tickets',
+            label: 'Gestion Support & Tickets 24/7',
+            icon: MessageSquare,
+            iconWrapClass: 'bg-rose-50 text-rose-600 border-rose-200',
+            iconClass: 'text-rose-600',
+            badgeText: openTicketsCount > 0 ? `${openTicketsCount}` : undefined,
+            badgeClass: 'bg-rose-500 text-white',
+          },
+          {
+            id: 'users',
+            label: isSuperAdmin
+              ? 'Utilisateurs, VIP & Admins Adjoints'
+              : 'Utilisateurs & Validation VIP',
+            icon: Users,
+            iconWrapClass: 'bg-indigo-50 text-indigo-600 border-indigo-200',
+            iconClass: 'text-indigo-600',
+            badgeText: `${usersList.length}`,
+            badgeClass: 'bg-slate-100 text-slate-700',
+          },
+          {
+            id: 'service-restrictions',
+            label: 'Restrictions de Services',
+            icon: Ban,
+            iconWrapClass: 'bg-rose-50 text-rose-600 border-rose-200',
+            iconClass: 'text-rose-600',
+            badgeText: restrictedUsersCount > 0 ? `${restrictedUsersCount} restreints` : undefined,
+            badgeClass: 'bg-rose-100 text-rose-800',
+          },
+          {
+            id: 'referral-claims',
+            label: 'Retraits Parrainage',
+            icon: Gift,
+            iconWrapClass: 'bg-emerald-50 text-emerald-600 border-emerald-200',
+            iconClass: 'text-emerald-600',
+            badgeText:
+              pendingReferralCount > 0
+                ? `${pendingReferralCount} en attente`
+                : `${referralClaims.length}`,
+            badgeClass:
+              pendingReferralCount > 0
+                ? 'bg-amber-400 text-slate-950'
+                : 'bg-slate-100 text-slate-700',
+          },
+          {
+            id: 'promo-codes',
+            label: 'Codes Promo',
+            icon: Tag,
+            iconWrapClass: 'bg-amber-50 text-amber-600 border-amber-200',
+            iconClass: 'text-amber-600',
+            badgeText: activePromosCount > 0 ? `${activePromosCount} actifs` : undefined,
+            badgeClass: 'bg-amber-100 text-amber-800',
+          },
+          ...(isSuperAdmin
+            ? [
+                {
+                  id: 'amarboost' as const,
+                  label: 'Passerelle Moteur API',
+                  icon: Server,
+                  iconWrapClass: 'bg-indigo-50 text-indigo-600 border-indigo-200',
+                  iconClass: 'text-indigo-600',
+                  badgeText: amarboostInfo?.connected
+                    ? `$${Number(amarboostInfo.balanceUSD).toFixed(2)} USD`
+                    : 'Non connecté',
+                  badgeClass: amarboostInfo?.connected
                     ? 'bg-emerald-100 text-emerald-800'
-                    : 'bg-rose-100 text-rose-800'
-                }`}
-              >
-                {amarboostInfo?.connected ? `$${Number(amarboostInfo.balanceUSD).toFixed(2)} USD` : 'Non connecté'}
-              </span>
+                    : 'bg-rose-100 text-rose-800',
+                },
+                {
+                  id: 'emails' as const,
+                  label: 'E-mails de Paiement',
+                  icon: Mail,
+                  iconWrapClass: 'bg-emerald-50 text-emerald-600 border-emerald-200',
+                  iconClass: 'text-emerald-600',
+                  badgeText: 'Automatique',
+                  badgeClass: 'bg-emerald-100 text-emerald-800',
+                },
+              ]
+            : []),
+        ];
+
+        const activeItem =
+          adminNavItems.find((item) => item.id === activeAdminTab) || adminNavItems[0];
+        const ActiveIcon = activeItem.icon;
+        const totalAlerts = pendingCount + openTicketsCount + pendingReferralCount;
+
+        return (
+          <div
+            ref={adminMenuRef}
+            className="relative flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-b border-slate-200 dark:border-slate-800 pb-3"
+          >
+            <button
+              id="admin-nav-dropdown-btn"
+              type="button"
+              onClick={() => setIsAdminMenuOpen((prev) => !prev)}
+              aria-haspopup="menu"
+              aria-expanded={isAdminMenuOpen}
+              className="w-full sm:w-auto sm:min-w-[340px] max-w-full flex items-center justify-between gap-3 px-4 py-3 min-h-[52px] rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-indigo-400 dark:hover:border-indigo-500 shadow-sm hover:shadow-md transition-all cursor-pointer text-left"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <span
+                  className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 ${activeItem.iconWrapClass}`}
+                >
+                  <ActiveIcon className={`w-4 h-4 ${activeItem.iconClass}`} />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 leading-none mb-1">
+                    Section Admin active
+                  </div>
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-sm font-black text-slate-900 dark:text-white truncate">
+                      {activeItem.label}
+                    </span>
+                    {activeItem.badgeText && (
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-black shrink-0 ${activeItem.badgeClass}`}
+                      >
+                        {activeItem.badgeText}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 pl-2">
+                <span className="hidden xs:inline text-xs font-bold text-indigo-600 dark:text-indigo-400">
+                  Menu
+                </span>
+                <ChevronDown
+                  className={`w-4 h-4 text-slate-500 dark:text-slate-300 transition-transform duration-200 ${
+                    isAdminMenuOpen ? 'rotate-180 text-indigo-600' : ''
+                  }`}
+                />
+              </div>
             </button>
 
-            <button
-              id="admin-tab-emails"
-              onClick={() => setActiveAdminTab('emails')}
-              className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition cursor-pointer whitespace-nowrap ${
-                activeAdminTab === 'emails'
-                  ? 'bg-indigo-600 text-white shadow-md'
-                  : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-              }`}
-            >
-              <Mail className="w-4 h-4" />
-              <span>E-mails de Paiement ✉️</span>
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800">
-                Automatique
-              </span>
-            </button>
-          </>
-        )}
-      </div>
+            {totalAlerts > 0 && (
+              <div className="flex items-center gap-2 flex-wrap">
+                {pendingCount > 0 && activeAdminTab !== 'deposits' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveAdminTab('deposits');
+                      setIsAdminMenuOpen(false);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold hover:bg-amber-100 transition cursor-pointer"
+                  >
+                    <CreditCard className="w-3.5 h-3.5 text-amber-600" />
+                    <span>{pendingCount} recharge{pendingCount > 1 ? 's' : ''} en attente</span>
+                  </button>
+                )}
+                {openTicketsCount > 0 && activeAdminTab !== 'tickets' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveAdminTab('tickets');
+                      setIsAdminMenuOpen(false);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold hover:bg-rose-100 transition cursor-pointer"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5 text-rose-600" />
+                    <span>{openTicketsCount} ticket{openTicketsCount > 1 ? 's' : ''} ouvert{openTicketsCount > 1 ? 's' : ''}</span>
+                  </button>
+                )}
+                {pendingReferralCount > 0 && activeAdminTab !== 'referral-claims' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveAdminTab('referral-claims');
+                      setIsAdminMenuOpen(false);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold hover:bg-emerald-100 transition cursor-pointer"
+                  >
+                    <Gift className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>{pendingReferralCount} retrait{pendingReferralCount > 1 ? 's' : ''} parrainage</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {isAdminMenuOpen && (
+              <div
+                id="admin-nav-dropdown-menu"
+                role="menu"
+                className="absolute left-0 top-[calc(100%-4px)] sm:top-[calc(100%-2px)] z-50 w-full sm:w-[390px] max-w-[calc(100vw-2rem)] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl p-2 space-y-1 max-h-[70vh] overflow-y-auto"
+              >
+                {adminNavItems.map((item) => {
+                  const ItemIcon = item.icon;
+                  const isSelected = activeAdminTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      id={`admin-tab-${item.id}`}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setActiveAdminTab(item.id);
+                        setIsAdminMenuOpen(false);
+                      }}
+                      className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 min-h-[44px] rounded-xl text-left transition cursor-pointer ${
+                        isSelected
+                          ? 'bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-700 text-indigo-900 dark:text-indigo-100'
+                          : 'border border-transparent text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${item.iconWrapClass}`}
+                        >
+                          <ItemIcon className={`w-4 h-4 ${item.iconClass}`} />
+                        </span>
+                        <span className="text-xs sm:text-sm font-bold truncate">
+                          {item.label}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {item.badgeText && (
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-black whitespace-nowrap ${item.badgeClass}`}
+                          >
+                            {item.badgeText}
+                          </span>
+                        )}
+                        {isSelected && (
+                          <Check className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* TAB 1: VALIDATION DES RECHARGES */}
       {activeAdminTab === 'deposits' && (
@@ -3397,9 +3662,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     const isOrangeBank =
                       (txn.method && txn.method.toLowerCase().includes('orange bank')) ||
                       (txn.notes && txn.notes.includes('5430050284043894'));
-                    const isStripe =
-                      (txn.method && txn.method.toLowerCase().includes('stripe')) ||
-                      (txn.method && txn.method.toLowerCase().includes('carte'));
+                    const isCardPayment =
+                      Boolean(txn.method && txn.method.toLowerCase().includes('carte'));
                     const amountUSD = txn.amountUSD || 0;
                     const amountFCFA = txn.amountFCFA || Math.round(amountUSD * 600);
 
@@ -3415,15 +3679,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-black ${
                                 isOrangeBank
                                   ? 'bg-amber-500/15 text-amber-900 border border-amber-400/50'
-                                  : isStripe
+                                  : isCardPayment
                                   ? 'bg-blue-50 text-blue-800 border border-blue-200'
                                   : 'bg-indigo-50 text-indigo-800 border border-indigo-200'
                               }`}
                             >
                               {isOrangeBank
                                 ? '🏦 Virement Direct Orange Bank • Symplice (5430••••3894)'
-                                : isStripe
-                                ? '💳 Carte Bancaire / Stripe Sécurisé'
+                                : isCardPayment
+                                ? '💳 Carte Bancaire Sécurisée'
                                 : `📱 ${txn.method}`}
                             </span>
                             <span className="text-[10px] text-slate-400 font-mono">
@@ -4845,7 +5109,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   onClick={handleClearAllUsers}
                   disabled={clearingAllUsers}
                   className="text-xs bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-300 font-bold px-3 py-1.5 rounded-xl flex items-center gap-1.5 transition active:scale-95 cursor-pointer whitespace-nowrap disabled:opacity-50"
-                  title="Vider tous les comptes utilisateurs de test (préserve paulgoliath79@gmail.com)"
+                  title="Vider tous les comptes utilisateurs de test (préserve +237 681 356 639)"
                 >
                   {clearingAllUsers ? (
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -4897,8 +5161,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   .map((u) => {
                     const isVIP = !!u.isVIP;
                     const isToggling = togglingVipUid === u.uid;
-                    const isUserSuperAdmin =
-                      u.role === 'admin' || u.email?.toLowerCase() === 'paulgoliath79@gmail.com';
+                    const isUserSuperAdmin = isSuperAdminAccount(u);
                     const isUserSubAdmin = !isUserSuperAdmin && u.role === 'sub_admin';
                     const isTogglingSub = togglingSubAdminUid === u.uid;
 
@@ -5126,7 +5389,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             )}
 
                             {/* Bouton Supprimer Définitivement le Compte */}
-                            {u.email?.toLowerCase() !== 'paulgoliath79@gmail.com' && (
+                            {!isSuperAdminIdentity(u) && (
                               <button
                                 type="button"
                                 onClick={() => handleDeleteUser(u)}
@@ -5988,7 +6251,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         await signInWithGmail();
                         setIsGmailAuthConnected(true);
                       } catch (err: any) {
-                        alert(err.message || 'Erreur de connexion Google');
+                        showAdminToast('error', err.message || 'Erreur de connexion Google');
                       }
                     }}
                     className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-xs transition active:scale-95 cursor-pointer flex items-center gap-1.5"
@@ -6140,7 +6403,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     type="email"
                     value={smtpForm.user}
                     onChange={(e) => setSmtpForm({ ...smtpForm, user: e.target.value })}
-                    placeholder="Ex : paulgoliath79@gmail.com"
+                    placeholder="Ex : client@exemple.com"
                     className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2 text-xs text-slate-800 font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   />
                 </div>
@@ -6360,8 +6623,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               <button
                                 type="button"
                                 onClick={() => {
-                                  navigator.clipboard.writeText(c.phoneNumber);
-                                  alert(`Numéro ${c.phoneNumber} copié !`);
+                                  navigator.clipboard.writeText(c.phoneNumber).catch(() => {});
+                                  showAdminToast('success', `Numéro ${c.phoneNumber} copié !`);
                                 }}
                                 className="p-1 hover:bg-slate-100 rounded text-slate-500 cursor-pointer"
                                 title="Copier le numéro"
@@ -6910,8 +7173,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* VALIDATE / REJECT MODAL */}
       {actionTxn && (
-        <div className="fixed inset-0 bg-slate-900/75 backdrop-blur-xs z-50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
-          <div className="bg-white border border-slate-200 rounded-3xl max-w-lg w-full shadow-2xl p-5 sm:p-6 space-y-4 animate-in fade-in zoom-in-95 duration-150 relative max-h-[92vh] overflow-y-auto">
+        <div
+          onClick={() => {
+            setActionTxn(null);
+            setActionType(null);
+            setTargetCreditEmail('');
+          }}
+          className="fixed inset-0 bg-slate-900/75 backdrop-blur-xs z-50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white border border-slate-200 rounded-3xl max-w-lg w-full shadow-2xl p-5 sm:p-6 space-y-4 animate-in fade-in zoom-in-95 duration-150 relative max-h-[92vh] overflow-y-auto"
+          >
             <button
               onClick={() => {
                 setActionTxn(null);
@@ -7243,8 +7516,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* DIRECT USER BALANCE CREDIT MODAL */}
       {creditModalUser && (
-        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-slate-200">
+        <div
+          onClick={() => setCreditModalUser(null)}
+          className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-slate-200"
+          >
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2">
                 <div className="w-10 h-10 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center font-bold">
@@ -7386,8 +7665,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* CREATE NEW USER MODAL */}
       {isCreateUserModalOpen && (
-        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-slate-200 max-h-[90vh] overflow-y-auto">
+        <div
+          onClick={() => setIsCreateUserModalOpen(false)}
+          className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-slate-200 max-h-[90vh] overflow-y-auto"
+          >
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2.5">
                 <div className="w-10 h-10 rounded-2xl bg-indigo-50 border border-indigo-200 text-indigo-700 flex items-center justify-center font-bold">
@@ -7524,6 +7809,106 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Admin Inline Toast Banner */}
+      {adminToast && (
+        <div
+          className={`fixed bottom-5 right-5 z-[60] max-w-md rounded-2xl px-4 py-3 shadow-2xl border flex items-center justify-between gap-3 text-xs sm:text-sm font-bold animate-in fade-in slide-in-from-bottom-4 ${
+            adminToast.type === 'error'
+              ? 'bg-rose-950 text-rose-100 border-rose-700'
+              : adminToast.type === 'success'
+              ? 'bg-emerald-950 text-emerald-100 border-emerald-700'
+              : 'bg-slate-900 text-white border-slate-700'
+          }`}
+        >
+          <span>{adminToast.text}</span>
+          <button
+            type="button"
+            onClick={() => setAdminToast(null)}
+            className="p-1 rounded-lg hover:bg-white/10 cursor-pointer shrink-0"
+            aria-label="Fermer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* In-App Confirmation / Prompt Modal (iframe-safe) */}
+      {confirmDialog && (
+        <div
+          onClick={() => {
+            if (!confirmSubmitting) setConfirmDialog(null);
+          }}
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 max-w-md w-full p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <h3 className="text-base font-black text-slate-900 dark:text-white">
+                {confirmDialog.title}
+              </h3>
+              <button
+                type="button"
+                disabled={confirmSubmitting}
+                onClick={() => setConfirmDialog(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                aria-label="Fermer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 whitespace-pre-line leading-relaxed">
+              {confirmDialog.message}
+            </p>
+
+            {confirmDialog.withPrompt && (
+              <input
+                type="text"
+                value={confirmPromptValue}
+                onChange={(e) => setConfirmPromptValue(e.target.value)}
+                placeholder={confirmDialog.promptPlaceholder || 'Saisissez un motif...'}
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-2.5 text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={confirmSubmitting}
+                onClick={() => setConfirmDialog(null)}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold cursor-pointer"
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                disabled={confirmSubmitting}
+                onClick={async () => {
+                  const activeDlg = confirmDialog;
+                  const val = confirmPromptValue;
+                  setConfirmSubmitting(true);
+                  try {
+                    await activeDlg.onConfirm(activeDlg.withPrompt ? val : undefined);
+                  } finally {
+                    setConfirmSubmitting(false);
+                    setConfirmDialog(null);
+                  }
+                }}
+                className={`min-h-[40px] px-4 py-2 rounded-xl text-white text-xs font-black cursor-pointer disabled:opacity-60 ${
+                  confirmDialog.danger
+                    ? 'bg-rose-600 hover:bg-rose-700'
+                    : 'bg-emerald-600 hover:bg-emerald-700'
+                }`}
+              >
+                {confirmSubmitting ? 'Traitement...' : confirmDialog.confirmLabel}
+              </button>
+            </div>
           </div>
         </div>
       )}

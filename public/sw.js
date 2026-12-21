@@ -1,9 +1,9 @@
 // ThiBoost Service Worker for Web Push Notifications & Offline Resilience
 // Handles background order completion alerts even when the browser or app is closed.
 
-const CACHE_NAME = 'thiboost-cache-v1';
+const BUILD_ID = '__THIBOOST_BUILD_ID__';
+const CACHE_NAME = `thiboost-cache-${BUILD_ID}`;
 const PRECACHE_ASSETS = [
-  './',
   './manifest.json',
   './pwa-192x192.png',
   './pwa-512x512.png',
@@ -28,15 +28,27 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     Promise.all([
-      // Claim all clients immediately so push events can be processed right away
+      // Claim all clients immediately so push & update events can be processed right away
       self.clients.claim(),
-      // Clean up old caches
+      // Delete ALL caches from previous app versions
       caches.keys().then((keys) => {
         return Promise.all(
           keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))
         );
       }),
-    ])
+    ]).then(() => {
+      if (!BUILD_ID || BUILD_ID.includes('THIBOOST_BUILD_ID')) {
+        return;
+      }
+      return self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+        for (const client of clients) {
+          client.postMessage({
+            type: 'THIBOOST_APP_UPDATED',
+            buildId: BUILD_ID,
+          });
+        }
+      });
+    })
   );
 });
 
@@ -122,18 +134,47 @@ self.addEventListener('notificationclick', (event) => {
   );
 });
 
-// Optional Network-First caching strategy for offline resiliency
+// Optional Network-First caching strategy for offline resiliency (same-origin assets only)
 self.addEventListener('fetch', (event) => {
-  // Skip non-GET requests and API calls
-  if (event.request.method !== 'GET' || event.request.url.includes('/api/')) {
+  // Skip non-GET requests
+  if (event.request.method !== 'GET') {
+    return;
+  }
+
+  let requestUrl;
+  try {
+    requestUrl = new URL(event.request.url);
+  } catch (_e) {
+    return;
+  }
+
+  // Never intercept cross-origin requests (Firestore WebChannel, Firebase Auth, Google APIs, CDNs)
+  if (requestUrl.origin !== self.location.origin) {
+    return;
+  }
+
+  // Skip API calls, navigation HTML, and Vite dev module requests so stale HTML never breaks hashed bundles
+  if (
+    event.request.mode === 'navigate' ||
+    requestUrl.pathname === '/' ||
+    requestUrl.pathname.endsWith('.html') ||
+    requestUrl.pathname.startsWith('/api/') ||
+    requestUrl.pathname.includes('/@vite') ||
+    requestUrl.pathname.includes('/node_modules/')
+  ) {
     return;
   }
 
   event.respondWith(
     fetch(event.request)
       .then((response) => {
-        // Cache successful responses for offline support
-        if (response && response.status === 200 && response.type === 'basic') {
+        const contentType = response?.headers?.get('content-type') || '';
+        const isAssetJsOrCss =
+          requestUrl.pathname.startsWith('/assets/') && /\.(js|mjs|css)$/i.test(requestUrl.pathname);
+        const isWrongMimeForAsset = isAssetJsOrCss && contentType.includes('text/html');
+
+        // Cache only valid same-origin static responses
+        if (response && response.status === 200 && response.type === 'basic' && !isWrongMimeForAsset) {
           const responseToCache = response.clone();
           caches.open(CACHE_NAME).then((cache) => {
             cache.put(event.request, responseToCache);
@@ -145,9 +186,6 @@ self.addEventListener('fetch', (event) => {
         // Fallback to cache if network fails
         return caches.match(event.request).then((cachedResponse) => {
           if (cachedResponse) return cachedResponse;
-          if (event.request.mode === 'navigate') {
-            return caches.match('/');
-          }
           return new Response('Réseau indisponible (Mode hors-ligne ThiBoost)', {
             status: 503,
             statusText: 'Service Unavailable',

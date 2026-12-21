@@ -217,6 +217,16 @@ export const ServicesCatalogTab: React.FC<ServicesCatalogTabProps> = ({
     return filtered.slice(start, start + pageSize);
   }, [filtered, currentPage, pageSize]);
 
+  const goToPage = (page: number) => {
+    const target = Math.min(totalPages, Math.max(1, page));
+    setCurrentPage(target);
+    window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+    if (document.documentElement) document.documentElement.scrollTop = 0;
+    if (document.body) document.body.scrollTop = 0;
+    const mainEl = document.querySelector('main');
+    if (mainEl) mainEl.scrollTop = 0;
+  };
+
   return (
     <div id="services-catalog-container" className="space-y-4 sm:space-y-6">
       {/* VIP Loyalty Tracker Banner */}
@@ -657,14 +667,14 @@ export const ServicesCatalogTab: React.FC<ServicesCatalogTabProps> = ({
             <div className="flex items-center gap-1.5">
               <button
                 disabled={currentPage === 1}
-                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                onClick={() => goToPage(currentPage - 1)}
                 className="min-h-[40px] px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold disabled:opacity-40 cursor-pointer"
               >
                 Préc.
               </button>
               <button
                 disabled={currentPage === totalPages}
-                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                onClick={() => goToPage(currentPage + 1)}
                 className="min-h-[40px] px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold disabled:opacity-40 cursor-pointer"
               >
                 Suiv.
@@ -836,7 +846,7 @@ export const ServicesCatalogTab: React.FC<ServicesCatalogTabProps> = ({
                 <div className="flex items-center gap-1">
                   <button
                     disabled={currentPage === 1}
-                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                    onClick={() => goToPage(currentPage - 1)}
                     className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition shadow-2xs"
                     title="Page précédente"
                   >
@@ -844,7 +854,7 @@ export const ServicesCatalogTab: React.FC<ServicesCatalogTabProps> = ({
                   </button>
                   <button
                     disabled={currentPage === totalPages}
-                    onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                    onClick={() => goToPage(currentPage + 1)}
                     className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition shadow-2xs"
                     title="Page suivante"
                   >

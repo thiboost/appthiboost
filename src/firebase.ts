@@ -16,6 +16,7 @@ import {
 } from 'firebase/auth';
 import {
   getFirestore,
+  initializeFirestore,
   doc,
   setDoc,
   getDoc,
@@ -49,16 +50,33 @@ const databaseId = config.firestoreDatabaseId && config.firestoreDatabaseId !== 
   ? config.firestoreDatabaseId
   : undefined;
 
-export const db = databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+function createFirestoreInstance() {
+  const settings = {
+    experimentalForceLongPolling: true,
+    ignoreUndefinedProperties: true,
+  };
+  try {
+    return databaseId
+      ? initializeFirestore(app, settings, databaseId)
+      : initializeFirestore(app, settings);
+  } catch {
+    return databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+  }
+}
+
+export const db = createFirestoreInstance();
 
 // Validate Firestore connectivity at startup
 export async function testConnection(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration (client is offline).');
+      console.warn('Firestore connection temporarily offline — retrying automatically when reachable.');
     }
     return false;
   }

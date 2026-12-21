@@ -523,25 +523,25 @@ export const IconCompassGuide: React.FC<ThiBoostIconProps> = ({
 
 export const IconAccountUser: React.FC<ThiBoostIconProps> = ({
   className = 'w-4 h-4',
-  accentColor = '#F59E0B',
 }) => (
   <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
     <circle
       cx="12"
-      cy="8"
-      r="3.8"
+      cy="7.5"
+      r="4"
       fill="currentColor"
-      fillOpacity="0.16"
+      fillOpacity="0.2"
       stroke="currentColor"
-      strokeWidth="1.75"
+      strokeWidth="1.9"
     />
     <path
-      d="M4.8 19.6C5.6 16.3 8.45 14.4 12 14.4C15.55 14.4 18.4 16.3 19.2 19.6"
+      d="M4.5 20.2C4.5 16.35 7.86 13.7 12 13.7C16.14 13.7 19.5 16.35 19.5 20.2"
+      fill="currentColor"
+      fillOpacity="0.14"
       stroke="currentColor"
-      strokeWidth="1.75"
+      strokeWidth="1.9"
       strokeLinecap="round"
     />
-    <circle cx="17.8" cy="6.2" r="1.9" fill={accentColor} />
   </svg>
 );
 
@@ -642,39 +642,46 @@ export const IconSimMailVault: React.FC<ThiBoostIconProps> = ({
   accentColor = '#F59E0B',
 }) => (
   <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
-    {/* Chamfered SIM / digital identity chip frame */}
-    <path
-      d="M6.2 3.2H14.6L19.8 8.4V18.8C19.8 19.9 18.9 20.8 17.8 20.8H6.2C5.1 20.8 4.2 19.9 4.2 18.8V5.2C4.2 4.1 5.1 3.2 6.2 3.2Z"
-      fill="currentColor"
-      fillOpacity="0.13"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinejoin="round"
-    />
-    {/* Metallic gold embedded SIM & signal core */}
+    {/* Real Smartphone silhouette on the left */}
     <rect
-      x="7.4"
-      y="10.2"
-      width="9.2"
-      height="7.2"
-      rx="1.6"
+      x="2.5"
+      y="3"
+      width="9.5"
+      height="16.5"
+      rx="2"
+      fill="currentColor"
+      fillOpacity="0.14"
+      stroke="currentColor"
+      strokeWidth="1.7"
+    />
+    <line x1="6" y1="16.5" x2="8.5" y2="16.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    {/* Real Mail Envelope overlapping bottom-right */}
+    <rect
+      x="9.5"
+      y="9.5"
+      width="12"
+      height="9"
+      rx="1.8"
+      fill="#0F172A"
+      fillOpacity="0.08"
+      stroke={accentColor}
+      strokeWidth="1.75"
+    />
+    <rect
+      x="9.5"
+      y="9.5"
+      width="12"
+      height="9"
+      rx="1.8"
       fill={accentColor}
       fillOpacity="0.22"
-      stroke={accentColor}
-      strokeWidth="1.5"
     />
     <path
-      d="M10.4 10.2V17.4M13.6 10.2V17.4M7.4 13.8H16.6"
+      d="M10.2 10.6L15.5 14.6L20.8 10.6"
       stroke={accentColor}
-      strokeWidth="1.3"
+      strokeWidth="1.7"
       strokeLinecap="round"
-    />
-    {/* Top signal arc */}
-    <path
-      d="M8.5 7.2C10.1 6.1 12.1 6.1 13.7 7.2"
-      stroke={accentColor}
-      strokeWidth="1.5"
-      strokeLinecap="round"
+      strokeLinejoin="round"
     />
   </svg>
 );

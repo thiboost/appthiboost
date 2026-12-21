@@ -24,3 +24,9 @@ declare module '*.webp' {
   const src: string;
   export default src;
 }
+
+declare const __THIBOOST_BUILD_ID__: string | undefined;
+
+interface Window {
+  __THIBOOST_BUILD_ID__?: string;
+}

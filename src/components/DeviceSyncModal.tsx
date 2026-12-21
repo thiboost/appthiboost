@@ -108,7 +108,13 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
   const handleShareWhatsApp = () => {
     if (!syncCode || !directUrl) return;
     const msg = `Lien de synchronisation ThiBoost Mobile :\n${directUrl}\nOu entrez le code : ${syncCode} dans l'application installée sur votre téléphone.`;
-    window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank', 'noopener,noreferrer');
+    const a = document.createElement('a');
+    a.href = `https://wa.me/?text=${encodeURIComponent(msg)}`;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
   };
 
   const handleClaimSubmit = async (e: React.FormEvent) => {
@@ -134,8 +140,14 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs animate-in fade-in duration-200">
-      <div className="bg-white dark:bg-slate-900 w-full max-w-md rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[92vh]">
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs animate-in fade-in duration-200"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white dark:bg-slate-900 w-full max-w-md rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[92vh]"
+      >
         {/* Header */}
         <div className="bg-gradient-to-r from-indigo-700 via-indigo-800 to-purple-800 p-6 text-white relative">
           <button

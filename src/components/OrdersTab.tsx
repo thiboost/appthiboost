@@ -15,6 +15,9 @@ import {
   ShieldCheck,
   ChevronDown,
   Globe,
+  ShoppingBag,
+  AlertCircle,
+  X,
 } from 'lucide-react';
 import { SMMOrder, Currency, OrderStatus, UserAccount } from '../types';
 import { PLATFORMS_META } from '../data/servicesData';
@@ -28,6 +31,8 @@ interface OrdersTabProps {
   currency: Currency;
   onRefillRequested: (orderId: string) => void;
   onRefreshOrders: () => void;
+  onReorder?: (order: SMMOrder) => void;
+  onStartNewOrder?: () => void;
   currentUser?: UserAccount | null;
 }
 
@@ -36,6 +41,8 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
   currency,
   onRefillRequested,
   onRefreshOrders,
+  onReorder,
+  onStartNewOrder,
   currentUser,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
@@ -43,7 +50,7 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
   const [platformFilter, setPlatformFilter] = useState<string>('all');
   const [refillingOrderId, setRefillingOrderId] = useState<string | null>(null);
   const [copiedOrderId, setCopiedOrderId] = useState<string | null>(null);
-  const [refundNotice] = useState<string | null>(null);
+  const [refillFeedback, setRefillFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   // Silent persistence without surfacing technical storage details in UI
@@ -136,16 +143,29 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
 
   const handleRefill = async (orderId: string) => {
     setRefillingOrderId(orderId);
+    setRefillFeedback(null);
     try {
       const res = await authFetch(`/api/orders/${encodeURIComponent(orderId)}/refill`, { method: 'POST' });
-      const data = await res.json();
-      if (data.success) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
         onRefillRequested(orderId);
+        setRefillFeedback({
+          type: 'success',
+          text: data.message || `Demande de refill envoyée pour la commande ${orderId}.`,
+        });
+      } else {
+        setRefillFeedback({
+          type: 'error',
+          text: data.error || 'Le réapprovisionnement (Refill) est indisponible pour cette commande pour le moment.',
+        });
       }
-    } catch (e) {
-      console.error(e);
+    } catch {
+      setRefillFeedback({
+        type: 'error',
+        text: 'Erreur réseau lors de la demande de refill. Veuillez réessayer.',
+      });
     } finally {
-      setTimeout(() => setRefillingOrderId(null), 1000);
+      setTimeout(() => setRefillingOrderId(null), 600);
     }
   };
 
@@ -222,6 +242,7 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
     a.href = url;
     a.download = `commandes-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (
@@ -257,11 +278,31 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
         </div>
       </div>
 
-      {/* Refund Success Notice Banner */}
-      {refundNotice && (
-        <div className="bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-300 dark:border-emerald-800 rounded-2xl p-4 flex items-center gap-3 text-emerald-800 dark:text-emerald-200 text-xs sm:text-sm animate-fade-in shadow-xs">
-          <ShieldCheck className="w-5 h-5 text-emerald-600 shrink-0" />
-          <div className="font-semibold">{refundNotice}</div>
+      {/* Refill / Status Feedback Banner */}
+      {refillFeedback && (
+        <div
+          className={`rounded-2xl p-4 flex items-center justify-between gap-3 text-xs sm:text-sm animate-fade-in shadow-xs border ${
+            refillFeedback.type === 'success'
+              ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+              : 'bg-rose-50 dark:bg-rose-950/60 border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+          }`}
+        >
+          <div className="flex items-center gap-3">
+            {refillFeedback.type === 'success' ? (
+              <ShieldCheck className="w-5 h-5 text-emerald-600 shrink-0" />
+            ) : (
+              <AlertCircle className="w-5 h-5 text-rose-600 shrink-0" />
+            )}
+            <div className="font-semibold">{refillFeedback.text}</div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setRefillFeedback(null)}
+            className="p-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer shrink-0"
+            aria-label="Fermer"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
 
@@ -333,16 +374,30 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
 
       {/* Orders Table / Cards */}
       {filteredOrders.length === 0 ? (
-        <div className="bg-white dark:bg-slate-900 p-12 text-center rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">
+        <div className="bg-white dark:bg-slate-900 p-10 sm:p-12 text-center rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">
           <div className="w-12 h-12 rounded-2xl bg-indigo-50 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mx-auto mb-3 border border-indigo-100 dark:border-indigo-800/60">
-            <Filter className="w-6 h-6" />
+            {orders.length === 0 ? <ShoppingBag className="w-6 h-6" /> : <Filter className="w-6 h-6" />}
           </div>
-          <h3 className="text-slate-900 dark:text-slate-100 font-bold text-base">Aucune commande trouvée</h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Aucune commande ne correspond aux filtres actuels
-            {platformFilter !== 'all' ? ` pour la plateforme "${platformFilter}"` : ''}
-            {statusFilter !== 'all' ? ` avec le statut "${statusFilter}"` : ''}.
+          <h3 className="text-slate-900 dark:text-slate-100 font-bold text-base">
+            {orders.length === 0 ? 'Aucune commande pour le moment' : 'Aucune commande trouvée'}
+          </h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-md mx-auto">
+            {orders.length === 0
+              ? 'Lancez votre premier boost en quelques secondes : choisissez un réseau, collez votre lien et suivez la livraison ici en direct.'
+              : `Aucune commande ne correspond aux filtres actuels${
+                  platformFilter !== 'all' ? ` pour la plateforme "${platformFilter}"` : ''
+                }${statusFilter !== 'all' ? ` avec le statut "${statusFilter}"` : ''}.`}
           </p>
+          {orders.length === 0 && onStartNewOrder && (
+            <button
+              type="button"
+              onClick={onStartNewOrder}
+              className="mt-4 min-h-[44px] inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-extrabold shadow-xs transition cursor-pointer"
+            >
+              <ShoppingBag className="w-4 h-4" />
+              <span>Passer ma première commande</span>
+            </button>
+          )}
           {(platformFilter !== 'all' || statusFilter !== 'all' || searchQuery) && (
             <button
               type="button"
@@ -351,7 +406,7 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
                 setStatusFilter('all');
                 setSearchQuery('');
               }}
-              className="mt-3.5 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-indigo-600 dark:text-indigo-400 text-xs font-bold hover:bg-indigo-100 transition cursor-pointer"
+              className="mt-3.5 min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-indigo-600 dark:text-indigo-400 text-xs font-bold hover:bg-indigo-100 transition cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               Réinitialiser tous les filtres
@@ -579,7 +634,7 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
                 ) : null}
 
                 {/* Action footer */}
-                <div className="flex items-center justify-between pt-1 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
                   <div className="text-slate-500 dark:text-slate-400 text-[11px]">
                     {order.dripFeed ? (
                       <span className="text-indigo-600 dark:text-indigo-400 font-semibold">
@@ -590,25 +645,39 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
                     )}
                   </div>
 
-                  {order.refillAvailable && (
-                    <div>
-                      {order.refillStatus === 'In Refill' ? (
-                        <span className="text-xs font-semibold text-sky-600 dark:text-sky-400 flex items-center gap-1">
-                          <RefreshCw className="w-3 h-3 animate-spin" />
-                          Refill en cours...
-                        </span>
-                      ) : (
-                        <button
-                          onClick={() => handleRefill(order.id)}
-                          disabled={refillingOrderId === order.id}
-                          className="flex items-center gap-1 px-3 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/80 hover:bg-indigo-100 dark:hover:bg-indigo-900 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/80 text-xs font-bold transition active:scale-95 cursor-pointer shadow-2xs"
-                        >
-                          <RotateCcw className="w-3 h-3" />
-                          Demander Refill (Garantie)
-                        </button>
-                      )}
-                    </div>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onReorder && (
+                      <button
+                        type="button"
+                        onClick={() => onReorder(order)}
+                        className="min-h-[38px] flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 text-slate-700 dark:text-slate-200 hover:text-indigo-700 dark:hover:text-indigo-300 border border-slate-200 dark:border-slate-700 text-xs font-bold transition active:scale-95 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Recommander</span>
+                      </button>
+                    )}
+
+                    {order.refillAvailable && (
+                      <div>
+                        {order.refillStatus === 'In Refill' ? (
+                          <span className="text-xs font-semibold text-sky-600 dark:text-sky-400 flex items-center gap-1">
+                            <RefreshCw className="w-3 h-3 animate-spin" />
+                            Refill en cours...
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleRefill(order.id)}
+                            disabled={refillingOrderId === order.id}
+                            className="min-h-[38px] flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/80 hover:bg-indigo-100 dark:hover:bg-indigo-900 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/80 text-xs font-bold transition active:scale-95 cursor-pointer shadow-2xs disabled:opacity-60"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            Demander Refill (Garantie)
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             );

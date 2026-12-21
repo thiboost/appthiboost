@@ -3,18 +3,46 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 
-export const SUPER_ADMIN_EMAIL = 'paulgoliath79@gmail.com';
-export const SUPER_ADMIN_UID = 'admin_paulgoliath79';
-export const SUPER_ADMIN_CORE9 = '690376452';
-export const SUPER_ADMIN_PHONE = '+237690376452';
+export const SUPER_ADMIN_EMAIL = '';
+export const SUPER_ADMIN_UID = 'phone_237681356639';
+export const SUPER_ADMIN_CORE9 = '681356639';
+export const SUPER_ADMIN_PHONE = '+237681356639';
 
 const PHONE_REGISTRY_FILE = path.resolve(process.cwd(), 'server', 'phone_registry.json');
+const ADMIN_CREDENTIAL_FILE = path.resolve(process.cwd(), 'server', '.admin_credential.json');
 const SESSION_COOKIE_NAME = 'thiboost_auth_session';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const ADMIN_SESSION_TTL_MS = 10 * 365 * 24 * 60 * 60 * 1000;
+const COOKIE_MAX_AGE_ADMIN_SEC = 400 * 24 * 60 * 60; // Max allowed by modern browsers (auto-renewed on every session check)
 
-// Signed session secret: env var first, ephemeral cryptographic random fallback (never written to disk)
-const SESSION_SIGNING_SECRET: string =
-  (process.env.AUTH_SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+interface AdminCredentialStore {
+  uid: string;
+  phoneNumber: string;
+  displayName: string;
+  passwordHash: string;
+  updatedAt: string;
+}
+let isolatedAdminCred: AdminCredentialStore | null = null;
+
+// Signed session secret: env var first, persistent gitignored runtime secret fallback (0o600) so server restarts keep sessions valid
+const AUTH_SECRET_FILE = path.resolve(process.cwd(), 'server', '.auth_session_secret');
+function loadOrCreateAuthSessionSecret(): string {
+  const fromEnv = (process.env.AUTH_SESSION_SECRET || '').trim();
+  if (fromEnv.length >= 16) return fromEnv;
+  try {
+    if (fs.existsSync(AUTH_SECRET_FILE)) {
+      const fromDisk = fs.readFileSync(AUTH_SECRET_FILE, 'utf8').trim();
+      if (fromDisk.length >= 32) return fromDisk;
+    }
+    fs.mkdirSync(path.dirname(AUTH_SECRET_FILE), { recursive: true });
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(AUTH_SECRET_FILE, generated, { encoding: 'utf8', mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+const SESSION_SIGNING_SECRET: string = loadOrCreateAuthSessionSecret();
 
 // Load Firebase web config for ID token verification and Firestore REST lookup
 let firebaseWebConfig: { projectId?: string; apiKey?: string; firestoreDatabaseId?: string } = {};
@@ -213,7 +241,55 @@ export function verifySecret(plain: string, storedHash?: string | null): boolean
   return crypto.timingSafeEqual(a, b);
 }
 
+function loadAdminCredential(): void {
+  try {
+    if (fs.existsSync(ADMIN_CREDENTIAL_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(ADMIN_CREDENTIAL_FILE, 'utf8'));
+      if (parsed && typeof parsed.passwordHash === 'string' && parsed.passwordHash.trim().length > 0) {
+        isolatedAdminCred = {
+          uid: SUPER_ADMIN_UID,
+          phoneNumber: SUPER_ADMIN_PHONE,
+          displayName: typeof parsed.displayName === 'string' && parsed.displayName.trim() ? parsed.displayName.trim() : 'Thibault (Admin Principal)',
+          passwordHash: parsed.passwordHash.trim(),
+          updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+        };
+      }
+    }
+  } catch {
+    // non-blocking
+  }
+}
+
+function saveAdminCredential(store: AdminCredentialStore): void {
+  try {
+    const dir = path.dirname(ADMIN_CREDENTIAL_FILE);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(ADMIN_CREDENTIAL_FILE, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
+    isolatedAdminCred = store;
+  } catch {
+    isolatedAdminCred = store;
+  }
+}
+
+function isProtectedSuperAdminRecord(rec: Partial<RegisteredAccountRecord>): boolean {
+  const cleanUid = String(rec.uid || '').trim().toLowerCase();
+  if (cleanUid === SUPER_ADMIN_UID.toLowerCase()) return true;
+  if (rec.core9 === SUPER_ADMIN_CORE9) return true;
+  const info = canonicalizePhone(rec.phoneNumber || rec.phoneClean || (cleanUid.startsWith('phone_') ? cleanUid : ''));
+  return info.core9 === SUPER_ADMIN_CORE9;
+}
+
 function indexRecord(rec: RegisteredAccountRecord) {
+  // Never store or index the Super Admin inside the mutable client/user registry
+  if (isProtectedSuperAdminRecord(rec)) {
+    return;
+  }
+  // No regular/user registry entry may ever hold role='admin'
+  if (rec.role === 'admin') {
+    rec.role = 'user';
+  }
   registryByUid.set(rec.uid.toLowerCase(), rec);
   if (rec.email) {
     const cleanEmail = rec.email.trim().toLowerCase();
@@ -221,15 +297,25 @@ function indexRecord(rec: RegisteredAccountRecord) {
       registryByEmail.set(cleanEmail, rec.uid);
     }
   }
-  const allVars = new Set<string>(rec.variants || []);
+  const superAdminVars = new Set(canonicalizePhone(SUPER_ADMIN_PHONE).allVariants);
+  const allVars = new Set<string>();
+  for (const v of rec.variants || []) {
+    if (!superAdminVars.has(v)) allVars.add(v);
+  }
   if (rec.phoneNumber) {
-    for (const v of canonicalizePhone(rec.phoneNumber).allVariants) allVars.add(v);
+    for (const v of canonicalizePhone(rec.phoneNumber).allVariants) {
+      if (!superAdminVars.has(v)) allVars.add(v);
+    }
   }
   if (rec.phoneClean) {
-    for (const v of canonicalizePhone(rec.phoneClean).allVariants) allVars.add(v);
+    for (const v of canonicalizePhone(rec.phoneClean).allVariants) {
+      if (!superAdminVars.has(v)) allVars.add(v);
+    }
   }
   if (rec.uid.toLowerCase().startsWith('phone_')) {
-    for (const v of canonicalizePhone(rec.uid).allVariants) allVars.add(v);
+    for (const v of canonicalizePhone(rec.uid).allVariants) {
+      if (!superAdminVars.has(v)) allVars.add(v);
+    }
   }
   rec.variants = Array.from(allVars);
   for (const v of rec.variants) {
@@ -247,9 +333,21 @@ export function loadPhoneRegistry(): void {
       const raw = JSON.parse(fs.readFileSync(PHONE_REGISTRY_FILE, 'utf8'));
       const records = Array.isArray(raw?.records) ? raw.records : Array.isArray(raw) ? raw : [];
       for (const rec of records) {
-        if (rec && rec.uid) {
-          indexRecord(rec);
+        if (!rec || !rec.uid) continue;
+        // One-time migration: if legacy phone_registry.json held the Super Admin passwordHash, move it to isolatedAdminCred
+        if (isProtectedSuperAdminRecord(rec)) {
+          if (!isolatedAdminCred && typeof rec.passwordHash === 'string' && rec.passwordHash.trim().length > 0) {
+            saveAdminCredential({
+              uid: SUPER_ADMIN_UID,
+              phoneNumber: SUPER_ADMIN_PHONE,
+              displayName: rec.displayName || 'Thibault (Admin Principal)',
+              passwordHash: rec.passwordHash.trim(),
+              updatedAt: rec.updatedAt || new Date().toISOString(),
+            });
+          }
+          continue;
         }
+        indexRecord(rec);
       }
     }
   } catch {
@@ -265,7 +363,7 @@ export function savePhoneRegistry(): void {
     }
     const payload = {
       updatedAt: new Date().toISOString(),
-      records: Array.from(registryByUid.values()),
+      records: Array.from(registryByUid.values()).filter((rec) => !isProtectedSuperAdminRecord(rec)),
     };
     fs.writeFileSync(PHONE_REGISTRY_FILE, JSON.stringify(payload, null, 2), 'utf8');
   } catch {
@@ -273,6 +371,7 @@ export function savePhoneRegistry(): void {
   }
 }
 
+loadAdminCredential();
 loadPhoneRegistry();
 
 export function findRegisteredByPhone(rawPhone?: string | null, defaultCountryCode = '+237'): RegisteredAccountRecord | null {
@@ -312,43 +411,94 @@ export function listAllRegisteredAccounts(): RegisteredAccountRecord[] {
 }
 
 export function upsertRegisteredAccount(rec: RegisteredAccountRecord): RegisteredAccountRecord {
+  if (isProtectedSuperAdminRecord(rec)) {
+    // Never write or overwrite Super Admin inside the client user registry
+    return getSuperAdminPublicRecord();
+  }
+  if (rec.role === 'admin') {
+    rec = { ...rec, role: 'user' };
+  }
   indexRecord(rec);
   savePhoneRegistry();
   return rec;
 }
 
-export function removeRegisteredAccount(criteria: { uid?: string | null; email?: string | null; phoneNumber?: string | null }): void {
+export function removeRegisteredAccount(criteria: { uid?: string | null; email?: string | null; phoneNumber?: string | null }): number {
   const cleanUid = String(criteria.uid || '').trim().toLowerCase();
   const cleanEmail = String(criteria.email || '').trim().toLowerCase();
-  if (cleanEmail === SUPER_ADMIN_EMAIL || cleanUid === SUPER_ADMIN_UID.toLowerCase()) {
-    return;
+  if (
+    (SUPER_ADMIN_EMAIL && cleanEmail === SUPER_ADMIN_EMAIL) ||
+    cleanUid === SUPER_ADMIN_UID.toLowerCase()
+  ) {
+    return 0;
   }
 
-  let target: RegisteredAccountRecord | null = null;
-  if (cleanUid) target = registryByUid.get(cleanUid) || null;
-  if (!target && cleanEmail) target = findRegisteredByEmail(cleanEmail);
-  if (!target && criteria.phoneNumber) target = findRegisteredByPhone(criteria.phoneNumber);
+  const targetVariants = new Set<string>();
+  const addPhoneVars = (raw?: string | null) => {
+    if (!raw) return;
+    const info = canonicalizePhone(raw);
+    for (const v of info.allVariants) targetVariants.add(v);
+    if (info.core9) targetVariants.add(info.core9);
+  };
+  addPhoneVars(criteria.phoneNumber);
+  if (cleanUid.startsWith('phone_')) addPhoneVars(cleanUid);
 
-  if (target) {
-    if (target.email?.toLowerCase() === SUPER_ADMIN_EMAIL || target.uid === SUPER_ADMIN_UID) {
-      return;
+  const toDelete = new Set<string>();
+  for (const [key, rec] of registryByUid.entries()) {
+    if (
+      rec.uid === SUPER_ADMIN_UID ||
+      rec.core9 === SUPER_ADMIN_CORE9 ||
+      (SUPER_ADMIN_EMAIL && rec.email?.toLowerCase() === SUPER_ADMIN_EMAIL)
+    ) {
+      continue;
     }
-    registryByUid.delete(target.uid.toLowerCase());
-    if (target.email) {
-      registryByEmail.delete(target.email.trim().toLowerCase());
+    const recUid = rec.uid.trim().toLowerCase();
+    const recEmail = rec.email ? rec.email.trim().toLowerCase() : '';
+    const matchesUid = Boolean(cleanUid && (recUid === cleanUid || key === cleanUid));
+    const matchesEmail = Boolean(cleanEmail && recEmail === cleanEmail);
+    const matchesPhone =
+      targetVariants.size > 0 &&
+      (
+        (rec.core9 && targetVariants.has(rec.core9)) ||
+        (rec.variants || []).some((v) => targetVariants.has(v)) ||
+        (rec.phoneClean && canonicalizePhone(rec.phoneClean).allVariants.some((v) => targetVariants.has(v)))
+      );
+
+    if (matchesUid || matchesEmail || matchesPhone) {
+      toDelete.add(key);
     }
-    for (const v of target.variants || []) {
-      if (registryByVariant.get(v)?.toLowerCase() === target.uid.toLowerCase()) {
+  }
+
+  for (const key of toDelete) {
+    const rec = registryByUid.get(key);
+    if (!rec) continue;
+    registryByUid.delete(key);
+    if (rec.email) {
+      const em = rec.email.trim().toLowerCase();
+      if (registryByEmail.get(em)?.toLowerCase() === rec.uid.toLowerCase()) {
+        registryByEmail.delete(em);
+      }
+    }
+    for (const v of rec.variants || []) {
+      if (registryByVariant.get(v)?.toLowerCase() === rec.uid.toLowerCase()) {
         registryByVariant.delete(v);
       }
     }
+  }
+
+  if (toDelete.size > 0) {
     savePhoneRegistry();
   }
+  return toDelete.size;
 }
 
 export function clearNonAdminPhoneRegistry(): void {
   for (const [k, rec] of Array.from(registryByUid.entries())) {
-    if (rec.email?.toLowerCase() === SUPER_ADMIN_EMAIL || rec.uid === SUPER_ADMIN_UID) {
+    if (
+      rec.uid === SUPER_ADMIN_UID ||
+      rec.core9 === SUPER_ADMIN_CORE9 ||
+      (SUPER_ADMIN_EMAIL && rec.email?.toLowerCase() === SUPER_ADMIN_EMAIL)
+    ) {
       continue;
     }
     registryByUid.delete(k);
@@ -362,34 +512,46 @@ export function clearNonAdminPhoneRegistry(): void {
 
 export function isSuperAdminIdentifier(opts: { uid?: string | null; email?: string | null; phoneNumber?: string | null }): boolean {
   const email = String(opts.email || '').trim().toLowerCase();
-  if (email === SUPER_ADMIN_EMAIL) return true;
+  if (SUPER_ADMIN_EMAIL && email === SUPER_ADMIN_EMAIL) return true;
   const uid = String(opts.uid || '').trim().toLowerCase();
-  if (uid === SUPER_ADMIN_UID || uid === SUPER_ADMIN_EMAIL) return true;
+  if (uid === SUPER_ADMIN_UID.toLowerCase()) return true;
   const info = canonicalizePhone(opts.phoneNumber || (uid.startsWith('phone_') ? uid : ''));
   if (info.core9 === SUPER_ADMIN_CORE9) return true;
   return false;
 }
 
+export function getSuperAdminPublicRecord(): RegisteredAccountRecord {
+  return {
+    uid: SUPER_ADMIN_UID,
+    email: null,
+    phoneNumber: SUPER_ADMIN_PHONE,
+    phoneClean: '237681356639',
+    core9: SUPER_ADMIN_CORE9,
+    variants: canonicalizePhone(SUPER_ADMIN_PHONE).allVariants,
+    displayName: isolatedAdminCred?.displayName || 'Thibault (Admin Principal)',
+    role: 'admin',
+    isVIP: true,
+    referralCode: 'TB-ADMIN',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: isolatedAdminCred?.updatedAt || new Date().toISOString(),
+  };
+}
+
 export function isFirstRunAdminClaimRequired(): boolean {
   const envPass = (process.env.ADMIN_ACCESS_PASSCODE || '').trim();
   if (envPass.length >= 6) return false;
-  const adminRec = registryByUid.get(SUPER_ADMIN_UID);
-  if (adminRec?.passwordHash) return false;
+  if (isolatedAdminCred?.passwordHash) return false;
   return true;
 }
 
 export function verifySuperAdminPasscode(candidatePassword: string): { ok: boolean; needsSetup: boolean } {
   const envPass = (process.env.ADMIN_ACCESS_PASSCODE || '').trim();
   if (envPass.length >= 6) {
-    const ok = envPass.startsWith('scrypt:')
-      ? verifySecret(candidatePassword, envPass)
-      : verifySecret(candidatePassword, envPass);
-    return { ok, needsSetup: false };
+    return { ok: verifySecret(candidatePassword, envPass), needsSetup: false };
   }
 
-  const adminRec = registryByUid.get(SUPER_ADMIN_UID);
-  if (adminRec?.passwordHash) {
-    return { ok: verifySecret(candidatePassword, adminRec.passwordHash), needsSetup: false };
+  if (isolatedAdminCred?.passwordHash) {
+    return { ok: verifySecret(candidatePassword, isolatedAdminCred.passwordHash), needsSetup: false };
   }
 
   return { ok: false, needsSetup: true };
@@ -397,23 +559,14 @@ export function verifySuperAdminPasscode(candidatePassword: string): { ok: boole
 
 export function setSuperAdminPasscodeHash(newPasscode: string): RegisteredAccountRecord {
   const now = new Date().toISOString();
-  const existing = registryByUid.get(SUPER_ADMIN_UID);
-  const rec: RegisteredAccountRecord = {
+  saveAdminCredential({
     uid: SUPER_ADMIN_UID,
-    email: SUPER_ADMIN_EMAIL,
     phoneNumber: SUPER_ADMIN_PHONE,
-    phoneClean: '237690376452',
-    core9: SUPER_ADMIN_CORE9,
-    variants: canonicalizePhone(SUPER_ADMIN_PHONE).allVariants,
-    displayName: existing?.displayName || 'Paul Goliath (Admin Principal)',
-    role: 'admin',
+    displayName: isolatedAdminCred?.displayName || 'Thibault (Admin Principal)',
     passwordHash: hashSecret(newPasscode),
-    isVIP: true,
-    referralCode: 'TB-ADMIN',
-    createdAt: existing?.createdAt || '2026-01-01T00:00:00.000Z',
     updatedAt: now,
-  };
-  return upsertRegisteredAccount(rec);
+  });
+  return getSuperAdminPublicRecord();
 }
 
 /**
@@ -429,6 +582,7 @@ export async function checkPhoneExistsInFirestoreRest(variants: string[], idToke
   displayName?: string;
   email?: string;
   phoneNumber?: string;
+  referralCode?: string;
   walletBalanceUSD?: number;
 }> {
   const projectId = firebaseWebConfig.projectId;
@@ -453,84 +607,190 @@ export async function checkPhoneExistsInFirestoreRest(variants: string[], idToke
       ? Number(field.integerValue)
       : undefined;
 
-  for (const variant of variants.slice(0, 6)) {
-    const cleanVar = variant.replace(/\D/g, '');
-    if (!cleanVar) continue;
+  const checkVariant = async (rawVariant: string) => {
+    const cleanVar = rawVariant.replace(/\D/g, '');
+    if (!cleanVar) return null;
 
-    // 1. Check immutable phone_registry/{variant}
-    try {
-      const regRes = await fetch(`${base}/phone_registry/${encodeURIComponent(cleanVar)}`, {
-        headers,
-        signal: AbortSignal.timeout(2500),
-      });
-      if (regRes.ok) {
-        const regJson: any = await regRes.json().catch(() => null);
-        if (regJson?.fields) {
-          return {
-            exists: true,
-            uid: extractString(regJson.fields.uid) || extractString(regJson.fields.uidRef) || `phone_${cleanVar}`,
-          };
-        }
+    const fetchDoc = async (collectionName: string, docId: string) => {
+      try {
+        const res = await fetch(`${base}/${collectionName}/${encodeURIComponent(docId)}`, {
+          headers,
+          signal: AbortSignal.timeout(2500),
+        });
+        if (!res.ok) return null;
+        const json: any = await res.json().catch(() => null);
+        return json?.fields ? json.fields : null;
+      } catch {
+        return null;
       }
-    } catch {
-      // ignore timeout/network
+    };
+
+    const [pFields, uFields, regFields] = await Promise.all([
+      fetchDoc('phone_accounts', cleanVar),
+      fetchDoc('users', `phone_${cleanVar}`),
+      fetchDoc('phone_registry', cleanVar),
+    ]);
+
+    if (pFields) {
+      const legacyPass = extractString(pFields.password);
+      return {
+        exists: true,
+        uid: extractString(pFields.uid) || `phone_${cleanVar}`,
+        hasPasswordField: Boolean(legacyPass || extractString(pFields.passwordHash)),
+        legacyPassword: legacyPass,
+        role: extractString(pFields.role),
+        displayName: extractString(pFields.displayName),
+        email: extractString(pFields.email),
+        phoneNumber: extractString(pFields.phoneNumber),
+        referralCode: extractString(pFields.referralCode),
+        walletBalanceUSD: extractNum(pFields.walletBalanceUSD),
+      };
     }
 
-    // 2. Check phone_accounts/{variant}
-    try {
-      const pRes = await fetch(`${base}/phone_accounts/${encodeURIComponent(cleanVar)}`, {
-        headers,
-        signal: AbortSignal.timeout(2500),
-      });
-      if (pRes.ok) {
-        const pJson: any = await pRes.json().catch(() => null);
-        if (pJson?.fields) {
-          const f = pJson.fields;
-          const legacyPass = extractString(f.password);
+    if (uFields) {
+      const legacyPass = extractString(uFields.password);
+      return {
+        exists: true,
+        uid: extractString(uFields.uid) || `phone_${cleanVar}`,
+        hasPasswordField: Boolean(legacyPass || extractString(uFields.passwordHash)),
+        legacyPassword: legacyPass,
+        role: extractString(uFields.role),
+        displayName: extractString(uFields.displayName),
+        email: extractString(uFields.email),
+        phoneNumber: extractString(uFields.phoneNumber),
+        referralCode: extractString(uFields.referralCode),
+        walletBalanceUSD: extractNum(uFields.walletBalanceUSD),
+      };
+    }
+
+    // Ignore orphaned phone_registry entries whose referenced user doc was already deleted
+    if (regFields) {
+      const matchedUid = extractString(regFields.uid) || extractString(regFields.uidRef);
+      if (matchedUid && matchedUid !== `phone_${cleanVar}`) {
+        const refUserFields = await fetchDoc('users', matchedUid);
+        if (refUserFields) {
+          const legacyPass = extractString(refUserFields.password);
           return {
             exists: true,
-            uid: extractString(f.uid) || `phone_${cleanVar}`,
-            hasPasswordField: Boolean(legacyPass || extractString(f.passwordHash)),
+            uid: matchedUid,
+            hasPasswordField: Boolean(legacyPass || extractString(refUserFields.passwordHash)),
             legacyPassword: legacyPass,
-            role: extractString(f.role),
-            displayName: extractString(f.displayName),
-            email: extractString(f.email),
-            phoneNumber: extractString(f.phoneNumber),
-            walletBalanceUSD: extractNum(f.walletBalanceUSD),
+            role: extractString(refUserFields.role),
+            displayName: extractString(refUserFields.displayName),
+            email: extractString(refUserFields.email),
+            phoneNumber: extractString(refUserFields.phoneNumber),
+            referralCode: extractString(refUserFields.referralCode),
+            walletBalanceUSD: extractNum(refUserFields.walletBalanceUSD),
           };
         }
       }
-    } catch {
-      // ignore
     }
 
-    // 3. Check users/phone_{variant}
-    try {
-      const uRes = await fetch(`${base}/users/${encodeURIComponent(`phone_${cleanVar}`)}`, {
-        headers,
-        signal: AbortSignal.timeout(2500),
-      });
-      if (uRes.ok) {
-        const uJson: any = await uRes.json().catch(() => null);
-        if (uJson?.fields) {
-          const f = uJson.fields;
-          const legacyPass = extractString(f.password);
-          return {
-            exists: true,
-            uid: `phone_${cleanVar}`,
-            hasPasswordField: Boolean(legacyPass || extractString(f.passwordHash)),
-            legacyPassword: legacyPass,
-            role: extractString(f.role),
-            displayName: extractString(f.displayName),
-            email: extractString(f.email),
-            phoneNumber: extractString(f.phoneNumber),
-            walletBalanceUSD: extractNum(f.walletBalanceUSD),
-          };
-        }
+    return null;
+  };
+
+  const results = await Promise.all(variants.slice(0, 6).map(checkVariant));
+  const match = results.find((r) => r && r.exists);
+  if (match) {
+    return match;
+  }
+
+  return { exists: false };
+}
+
+export async function checkEmailExistsInFirestoreRest(email: string): Promise<{
+  exists: boolean;
+  uid?: string;
+  role?: string;
+  displayName?: string;
+  email?: string;
+  phoneNumber?: string;
+  referralCode?: string;
+  walletBalanceUSD?: number;
+}> {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const projectId = firebaseWebConfig.projectId;
+  const dbId = firebaseWebConfig.firestoreDatabaseId || '(default)';
+  if (!projectId || !cleanEmail || !cleanEmail.includes('@')) {
+    return { exists: false };
+  }
+
+  const base = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(dbId)}/documents`;
+  const emailUid = `email_${crypto.createHash('sha256').update(cleanEmail).digest('hex').slice(0, 16)}`;
+
+  const extractString = (field: any): string | undefined =>
+    typeof field?.stringValue === 'string' ? field.stringValue : undefined;
+  const extractNum = (field: any): number | undefined =>
+    typeof field?.doubleValue === 'number'
+      ? field.doubleValue
+      : typeof field?.integerValue === 'string'
+      ? Number(field.integerValue)
+      : undefined;
+
+  try {
+    const docRes = await fetch(`${base}/users/${encodeURIComponent(emailUid)}`, {
+      signal: AbortSignal.timeout(2500),
+    });
+    if (docRes.ok) {
+      const docJson: any = await docRes.json().catch(() => null);
+      if (docJson?.fields) {
+        const f = docJson.fields;
+        return {
+          exists: true,
+          uid: emailUid,
+          role: extractString(f.role),
+          displayName: extractString(f.displayName),
+          email: extractString(f.email) || cleanEmail,
+          phoneNumber: extractString(f.phoneNumber),
+          referralCode: extractString(f.referralCode),
+          walletBalanceUSD: extractNum(f.walletBalanceUSD),
+        };
       }
-    } catch {
-      // ignore
     }
+  } catch {
+    // ignore
+  }
+
+  try {
+    const queryRes = await fetch(`${base}:runQuery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'users' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'email' },
+              op: 'EQUAL',
+              value: { stringValue: cleanEmail },
+            },
+          },
+          limit: 1,
+        },
+      }),
+      signal: AbortSignal.timeout(3000),
+    });
+    if (queryRes.ok) {
+      const rows: any[] = await queryRes.json().catch(() => []);
+      const firstDoc = Array.isArray(rows) ? rows.find((r) => r?.document?.fields) : null;
+      if (firstDoc?.document) {
+        const docPath = String(firstDoc.document.name || '');
+        const docId = docPath.split('/').pop() || emailUid;
+        const f = firstDoc.document.fields;
+        return {
+          exists: true,
+          uid: docId,
+          role: extractString(f.role),
+          displayName: extractString(f.displayName),
+          email: extractString(f.email) || cleanEmail,
+          phoneNumber: extractString(f.phoneNumber),
+          referralCode: extractString(f.referralCode),
+          walletBalanceUSD: extractNum(f.walletBalanceUSD),
+        };
+      }
+    }
+  } catch {
+    // ignore
   }
 
   return { exists: false };
@@ -611,15 +871,21 @@ export function createSignedSessionToken(account: {
   role?: 'user' | 'sub_admin' | 'admin';
 }): { token: string; payload: VerifiedSessionPayload } {
   const now = Date.now();
+  const normalizedRole: 'user' | 'sub_admin' | 'admin' =
+    account.role === 'admin' || account.role === 'sub_admin' ? account.role : 'user';
+  const ttlMs =
+    normalizedRole === 'admin' || normalizedRole === 'sub_admin'
+      ? ADMIN_SESSION_TTL_MS
+      : SESSION_TTL_MS;
   const payload: VerifiedSessionPayload = {
     sid: crypto.randomBytes(16).toString('hex'),
     uid: account.uid,
     email: account.email ? String(account.email).trim().toLowerCase() : null,
     phoneNumber: account.phoneNumber ? String(account.phoneNumber).trim() : null,
     displayName: account.displayName || 'Membre ThiBoost',
-    role: account.role === 'admin' || account.role === 'sub_admin' ? account.role : 'user',
+    role: normalizedRole,
     iat: now,
-    exp: now + SESSION_TTL_MS,
+    exp: now + ttlMs,
   };
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SIGNING_SECRET).update(encoded).digest('hex');
@@ -732,7 +998,11 @@ export function extractRawFirebaseToken(req: express.Request): string | null {
 export function setSessionCookie(req: express.Request, res: express.Response, token: string): void {
   const protoHeader = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
   const isHttps = req.secure || protoHeader.includes('https');
-  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const verified = verifySignedSessionToken(token);
+  const isAdminSession = verified?.role === 'admin' || verified?.role === 'sub_admin';
+  const maxAgeSec = isAdminSession
+    ? COOKIE_MAX_AGE_ADMIN_SEC
+    : Math.floor(SESSION_TTL_MS / 1000);
   if (isHttps) {
     res.setHeader(
       'Set-Cookie',

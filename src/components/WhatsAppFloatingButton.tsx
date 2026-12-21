@@ -1,18 +1,49 @@
-import React, { useState } from 'react';
-import { X, Send, Clock, ArrowRight, ExternalLink, PhoneCall, Eye, EyeOff } from 'lucide-react';
+import React, { useState, useRef, useEffect } from 'react';
+import { X, Send, Clock, ArrowRight, ExternalLink, PhoneCall, Eye, EyeOff, LifeBuoy } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
 import { IconWhatsAppExec, IconRefillShield } from './ThiBoostIcons';
 
 interface WhatsAppFloatingButtonProps {
   phoneNumber?: string;
+  onOpenTickets?: () => void;
 }
 
 export const WhatsAppFloatingButton: React.FC<WhatsAppFloatingButtonProps> = ({
   phoneNumber = '237690376452',
+  onOpenTickets,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [customMsg, setCustomMsg] = useState('');
   const [showNumber, setShowNumber] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  // Close automatically when clicking/tapping outside or pressing Escape
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const handleOutsideClick = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (containerRef.current?.contains(target)) return;
+      setIsOpen(false);
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('touchstart', handleOutsideClick);
+    document.addEventListener('keydown', handleKeyDown);
+
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('touchstart', handleOutsideClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isOpen]);
 
   const displayPhone = '+237 690 376 452';
 
@@ -42,14 +73,23 @@ export const WhatsAppFloatingButton: React.FC<WhatsAppFloatingButtonProps> = ({
   const handleOpenWhatsApp = (text?: string) => {
     const messageToSend = text || customMsg.trim() || "Bonjour ThiBoost, j'aimerais avoir des informations sur vos services SMM.";
     const url = `https://wa.me/${phoneNumber}?text=${encodeURIComponent(messageToSend)}`;
-    window.open(url, '_blank', 'noopener,noreferrer');
+    const a = document.createElement('a');
+    a.href = url;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
     setIsOpen(false);
   };
 
   return (
     <>
       {/* Floating Action Button (Positioned bottom-left for seamless UX alongside notifications) */}
-      <div className="fixed bottom-20 lg:bottom-5 left-2.5 sm:left-5 z-40 flex flex-col items-start pointer-events-auto max-w-[calc(100vw-1.25rem)]">
+      <div
+        ref={containerRef}
+        className="fixed bottom-[84px] lg:bottom-5 left-2.5 sm:left-5 z-40 flex flex-col items-start pointer-events-auto max-w-[calc(100vw-1.25rem)]"
+      >
         {/* Expanded Quick Chat Card */}
         {isOpen && (
           <div className="mb-3 w-[calc(100vw-1.5rem)] max-w-[340px] sm:max-w-[360px] bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden animate-in fade-in slide-in-from-bottom-5 duration-200">
@@ -111,6 +151,34 @@ export const WhatsAppFloatingButton: React.FC<WhatsAppFloatingButtonProps> = ({
                   )}
                 </div>
               </div>
+
+              {/* Espace Ticket Support */}
+              {onOpenTickets && (
+                <button
+                  id="open-tickets-from-whatsapp-btn"
+                  type="button"
+                  onClick={() => {
+                    setIsOpen(false);
+                    onOpenTickets();
+                  }}
+                  className="w-full min-h-[48px] text-left p-3 rounded-2xl bg-indigo-50/90 dark:bg-indigo-950/50 hover:bg-indigo-100/90 dark:hover:bg-indigo-900/60 border border-indigo-200 dark:border-indigo-800/80 transition-all flex items-center justify-between gap-2.5 group shadow-2xs cursor-pointer active:scale-[0.99]"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                      <LifeBuoy className="w-4.5 h-4.5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-extrabold text-indigo-950 dark:text-indigo-100 truncate">
+                        Espace Ticket Support
+                      </div>
+                      <div className="text-[11px] text-indigo-700/90 dark:text-indigo-300/90 truncate">
+                        Ouvrir ou suivre un ticket d'assistance
+                      </div>
+                    </div>
+                  </div>
+                  <ArrowRight className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+                </button>
+              )}
 
               {/* Quick Prompt Buttons */}
               <div className="space-y-1.5">

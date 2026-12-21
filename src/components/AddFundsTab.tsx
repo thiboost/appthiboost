@@ -26,14 +26,7 @@ import { PaymentIcon } from './PaymentIcon';
 import { authFetch } from '../lib/authSession';
 import { sanitizeSafeHttpUrl } from '../lib/urlSafety';
 
-export type AutoPaymentProviderId =
-  | 'saspay'
-  | 'stripe'
-  | 'fapshi'
-  | 'paystack'
-  | 'flutterwave'
-  | 'cinetpay'
-  | 'manual';
+export type AutoPaymentProviderId = 'saspay' | 'manual';
 
 interface AutoProviderOption {
   id: AutoPaymentProviderId;
@@ -77,6 +70,9 @@ interface AddFundsTabProps {
   onGoToNewOrder?: () => void;
   currentUser?: UserAccount | null;
   onRequireAuth?: () => void;
+  prefillAmountFCFA?: number | null;
+  prefillReason?: string | null;
+  onClearPrefill?: () => void;
 }
 
 interface CountryPhoneConfig {
@@ -231,10 +227,15 @@ export const AddFundsTab: React.FC<AddFundsTabProps> = ({
   onGoToNewOrder,
   currentUser,
   onRequireAuth,
+  prefillAmountFCFA,
+  prefillReason,
+  onClearPrefill,
 }) => {
   const [providers, setProviders] = useState<AutoProviderOption[]>(FALLBACK_PROVIDERS);
   const [selectedProviderId, setSelectedProviderId] = useState<AutoPaymentProviderId>('saspay');
-  const [amountInput, setAmountInput] = useState<string>('');
+  const [amountInput, setAmountInput] = useState<string>(() =>
+    prefillAmountFCFA && prefillAmountFCFA > 0 ? String(Math.round(prefillAmountFCFA)) : ''
+  );
   const initialParsedPhone = parseInitialCountryAndLocalPhone(currentUser?.phoneNumber);
   const [selectedCountryCode, setSelectedCountryCode] = useState<string>(initialParsedPhone.countryCode);
   const [phoneNumberInput, setPhoneNumberInput] = useState<string>(initialParsedPhone.localNumber);
@@ -275,6 +276,7 @@ export const AddFundsTab: React.FC<AddFundsTabProps> = ({
   const [isSuccessModalOpen, setIsSuccessModalOpen] = useState<boolean>(false);
   const [submittedTxn, setSubmittedTxn] = useState<WalletTransaction | null>(null);
   const redirectSectionRef = useRef<HTMLDivElement | null>(null);
+  const hasAutoFilledPhoneRef = useRef<boolean>(false);
 
   const isEmbeddedIframe = typeof window !== 'undefined' && window.self !== window.top;
 
@@ -285,7 +287,16 @@ export const AddFundsTab: React.FC<AddFundsTabProps> = ({
   }, [isEmbeddedIframe, activeCheckout]);
 
   useEffect(() => {
-    if (currentUser?.phoneNumber && !phoneNumberInput) {
+    if (typeof prefillAmountFCFA === 'number' && prefillAmountFCFA > 0) {
+      setAmountInput(String(Math.round(prefillAmountFCFA)));
+      setCheckoutError(null);
+      setStatusNotice(null);
+    }
+  }, [prefillAmountFCFA]);
+
+  useEffect(() => {
+    if (currentUser?.phoneNumber && !hasAutoFilledPhoneRef.current && !phoneNumberInput) {
+      hasAutoFilledPhoneRef.current = true;
       const parsed = parseInitialCountryAndLocalPhone(currentUser.phoneNumber);
       setSelectedCountryCode(parsed.countryCode);
       setPhoneNumberInput(parsed.localNumber);
@@ -383,8 +394,18 @@ export const AddFundsTab: React.FC<AddFundsTabProps> = ({
   }, []);
 
   const finalizeCreditedTransaction = useCallback(
-    (completedTxn: WalletTransaction, creditedAmountUSD: number) => {
-      const nextBalanceUSD = Number((balanceUSD + creditedAmountUSD).toFixed(4));
+    (
+      completedTxn: WalletTransaction,
+      creditedAmountUSD: number,
+      serverNewBalanceUSD?: number,
+      alreadyCredited?: boolean
+    ) => {
+      const nextBalanceUSD =
+        typeof serverNewBalanceUSD === 'number' && Number.isFinite(serverNewBalanceUSD)
+          ? Number(serverNewBalanceUSD.toFixed(4))
+          : alreadyCredited
+          ? Number(balanceUSD.toFixed(4))
+          : Number((balanceUSD + creditedAmountUSD).toFixed(4));
       clearStoredCheckout();
       setStatusNotice(null);
       setCheckoutError(null);
@@ -422,7 +443,10 @@ export const AddFundsTab: React.FC<AddFundsTabProps> = ({
     let attempts = 0;
 
     const pollInterval = setInterval(async () => {
-      if (!active || attempts >= 40) return;
+      if (!active || attempts >= 40) {
+        clearInterval(pollInterval);
+        return;
+      }
       attempts += 1;
       try {
         const res = await authFetch(
@@ -437,7 +461,9 @@ export const AddFundsTab: React.FC<AddFundsTabProps> = ({
           clearInterval(pollInterval);
           finalizeCreditedTransaction(
             data.transaction,
-            Number(data.amountUSD || data.transaction.amountUSD || activeCheckout.totalCreditedUSD)
+            Number(data.amountUSD || data.transaction.amountUSD || activeCheckout.totalCreditedUSD),
+            typeof data.newBalanceUSD === 'number' ? data.newBalanceUSD : undefined,
+            Boolean(data.alreadyCredited)
           );
         }
       } catch {
@@ -504,6 +530,10 @@ export const AddFundsTab: React.FC<AddFundsTabProps> = ({
           }),
         });
         const data = await res.json().catch(() => ({}));
+        if (res.status === 401) {
+          if (onRequireAuth) onRequireAuth();
+          throw new Error('Votre session a expiré. Veuillez vous reconnecter pour enregistrer votre paiement.');
+        }
         if (!res.ok || !data.success || !data.transaction) {
           throw new Error(data.error || 'Impossible d’enregistrer votre demande de paiement manuel.');
         }
@@ -536,6 +566,10 @@ export const AddFundsTab: React.FC<AddFundsTabProps> = ({
       });
 
       const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        if (onRequireAuth) onRequireAuth();
+        throw new Error('Votre session a expiré. Veuillez vous reconnecter pour continuer le paiement.');
+      }
       if (!res.ok || !data.success || !data.gateRedirectPath) {
         throw new Error(
           data.error || `Impossible de démarrer le paiement avec ${selectedProvider.shortLabel}.`
@@ -597,6 +631,10 @@ export const AddFundsTab: React.FC<AddFundsTabProps> = ({
       );
 
       const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        if (onRequireAuth) onRequireAuth();
+        throw new Error('Votre session a expiré. Reconnectez-vous puis vérifiez votre paiement.');
+      }
       if (!res.ok) {
         throw new Error(
           data.error || 'Paiement non encore confirmé.'
@@ -606,7 +644,9 @@ export const AddFundsTab: React.FC<AddFundsTabProps> = ({
       if (data.credited && data.transaction) {
         finalizeCreditedTransaction(
           data.transaction,
-          Number(data.amountUSD || data.transaction.amountUSD || activeCheckout.totalCreditedUSD)
+          Number(data.amountUSD || data.transaction.amountUSD || activeCheckout.totalCreditedUSD),
+          typeof data.newBalanceUSD === 'number' ? data.newBalanceUSD : undefined,
+          Boolean(data.alreadyCredited)
         );
       } else {
         setStatusNotice(
@@ -667,15 +707,67 @@ export const AddFundsTab: React.FC<AddFundsTabProps> = ({
 
       {/* 2. Direct Payment Form */}
       <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-lg p-6 sm:p-8 space-y-6">
-        {/* Step 1: Exact Amount Entry (No presets, 1 USD = 600 FCFA, Min 200 FCFA) */}
+        {/* Step 1: Amount Entry with Quick Presets (1 USD = 600 FCFA, Min 200 FCFA) */}
         <div className="space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-sm font-extrabold text-slate-900 dark:text-white">
               1. Montant exact à payer
             </span>
-            <span className="text-xs font-bold text-indigo-600 dark:text-indigo-400">
+            <span className="text-xs font-bold text-indigo-600 dark:text-indigo-400 tabular-nums">
               1 $ USD = {EXCHANGE_RATE} FCFA
             </span>
+          </div>
+
+          {typeof prefillAmountFCFA === 'number' && prefillAmountFCFA > 0 && (
+            <div className="rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 px-4 py-3 flex items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2.5 text-emerald-900 dark:text-emerald-200 min-w-0">
+                <Zap className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <div className="min-w-0">
+                  <span className="font-extrabold block">
+                    Montant suggéré pour votre commande : {Math.round(prefillAmountFCFA).toLocaleString('fr-FR')} FCFA
+                  </span>
+                  {prefillReason && (
+                    <span className="text-[11px] text-emerald-700 dark:text-emerald-300 block truncate">
+                      {prefillReason}
+                    </span>
+                  )}
+                </div>
+              </div>
+              {onClearPrefill && (
+                <button
+                  type="button"
+                  onClick={onClearPrefill}
+                  className="p-1.5 rounded-lg text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition cursor-pointer shrink-0"
+                  aria-label="Masquer la suggestion"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Quick-pick FCFA preset chips */}
+          <div className="flex flex-wrap items-center gap-2">
+            {[500, 1000, 2000, 5000, 10000, 25000].map((preset) => {
+              const isSelected = effectiveFCFA === preset;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => {
+                    setAmountInput(String(preset));
+                    setCheckoutError(null);
+                  }}
+                  className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-extrabold tabular-nums border transition cursor-pointer ${
+                    isSelected
+                      ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                      : 'bg-slate-50 dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-indigo-400 hover:bg-indigo-50/60 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {preset.toLocaleString('fr-FR')} FCFA
+                </button>
+              );
+            })}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -697,7 +789,7 @@ export const AddFundsTab: React.FC<AddFundsTabProps> = ({
                   setCheckoutError(null);
                 }}
                 placeholder={`Saisir le montant exact (min. ${selectedProvider.minFCFA} FCFA)`}
-                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-3 text-base font-extrabold text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-3 text-base font-extrabold text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none tabular-nums"
               />
             </div>
 
@@ -1165,8 +1257,24 @@ export const AddFundsTab: React.FC<AddFundsTabProps> = ({
         </div>
 
         {transactions.length === 0 ? (
-          <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
-            Aucune transaction enregistrée pour le moment.
+          <div className="p-8 sm:p-10 text-center space-y-3">
+            <p className="text-sm text-slate-500 dark:text-slate-400 font-medium">
+              Aucune transaction enregistrée pour le moment.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                const inputEl = document.getElementById('auto-amount-fcfa-input') as HTMLInputElement | null;
+                if (inputEl) {
+                  inputEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                  setTimeout(() => inputEl.focus(), 180);
+                }
+              }}
+              className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold shadow-xs transition cursor-pointer"
+            >
+              <Zap className="w-4 h-4" />
+              <span>Recharger maintenant</span>
+            </button>
           </div>
         ) : (
           <div className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1232,8 +1340,14 @@ export const AddFundsTab: React.FC<AddFundsTabProps> = ({
 
       {/* 4. Success Modal */}
       {isSuccessModalOpen && submittedTxn && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm">
-          <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-md w-full p-6 sm:p-8 shadow-2xl border border-emerald-500/30 space-y-5 relative animate-fade-in">
+        <div
+          onClick={() => setIsSuccessModalOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white dark:bg-slate-900 rounded-3xl max-w-md w-full p-6 sm:p-8 shadow-2xl border border-emerald-500/30 space-y-5 relative animate-fade-in"
+          >
             <button
               type="button"
               onClick={() => setIsSuccessModalOpen(false)}

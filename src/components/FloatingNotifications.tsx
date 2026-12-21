@@ -30,8 +30,6 @@ interface FloatingNotificationsProps {
   onViewInvoice?: (txnId: string) => void;
   soundEnabled?: boolean;
   onToggleSound?: () => void;
-  onTriggerDemoDeposit?: () => void;
-  onTriggerDemoOrder?: () => void;
 }
 
 export const FloatingNotifications: React.FC<FloatingNotificationsProps> = ({
@@ -43,8 +41,6 @@ export const FloatingNotifications: React.FC<FloatingNotificationsProps> = ({
   onViewInvoice,
   soundEnabled = true,
   onToggleSound,
-  onTriggerDemoDeposit,
-  onTriggerDemoOrder,
 }) => {
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [visibleToasts, setVisibleToasts] = useState<FloatingNotification[]>([]);
@@ -193,27 +189,6 @@ export const FloatingNotifications: React.FC<FloatingNotificationsProps> = ({
                   <X className="w-4 h-4" />
                 </button>
               </div>
-            </div>
-
-            {/* Quick Test / Demo Actions */}
-            <div className="px-3.5 py-2 bg-slate-50/60 dark:bg-slate-950/30 border-b border-slate-200 dark:border-slate-800/80 flex items-center gap-2 text-[11px]">
-              <span className="text-slate-500 dark:text-slate-400 text-[10px]">Aperçu rapide :</span>
-              {onTriggerDemoDeposit && (
-                <button
-                  onClick={onTriggerDemoDeposit}
-                  className="px-2.5 py-1 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/80 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60 rounded-lg font-semibold transition cursor-pointer"
-                >
-                  Test Dépôt
-                </button>
-              )}
-              {onTriggerDemoOrder && (
-                <button
-                  onClick={onTriggerDemoOrder}
-                  className="px-2.5 py-1 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/80 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/60 rounded-lg font-semibold transition cursor-pointer"
-                >
-                  Test Commande
-                </button>
-              )}
             </div>
 
             {/* Notifications List */}

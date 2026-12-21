@@ -92,6 +92,8 @@ export const FloatingAIAssistant: React.FC<FloatingAIAssistantProps> = ({
   const [chatLoading, setChatLoading] = useState(false);
   const [lastSyncTime, setLastSyncTime] = useState<string>(() => getCurrentClockTime());
   const bottomRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const launcherRef = useRef<HTMLButtonElement>(null);
 
   const userStorageKey = currentUser?.uid
     ? `thiboost_ai_conv_${currentUser.uid}`
@@ -241,6 +243,35 @@ export const FloatingAIAssistant: React.FC<FloatingAIAssistantProps> = ({
     }
   }, [messages.length, isOpen, chatLoading]);
 
+  // Close panel automatically when clicking/tapping outside or pressing Escape
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const handleOutsideClick = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (panelRef.current?.contains(target)) return;
+      if (launcherRef.current?.contains(target)) return;
+      setIsOpen(false);
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('touchstart', handleOutsideClick);
+    document.addEventListener('keydown', handleKeyDown);
+
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('touchstart', handleOutsideClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isOpen]);
+
   const persistMessages = useCallback(
     async (nextMessages: ChatMessage[]) => {
       const nowIso = new Date().toISOString();
@@ -370,6 +401,7 @@ export const FloatingAIAssistant: React.FC<FloatingAIAssistantProps> = ({
       {/* Floating ThiBoost AI Assistant Panel */}
       {isOpen && (
         <div
+          ref={panelRef}
           id="floating-ai-panel"
           className="fixed bottom-[7.5rem] lg:bottom-20 right-3 sm:right-5 z-50 w-[calc(100vw-1.5rem)] sm:w-[410px] max-h-[72dvh] sm:h-[550px] bg-white/95 dark:bg-slate-900/95 backdrop-blur-xl border border-slate-200 dark:border-slate-800 rounded-3xl shadow-2xl flex flex-col overflow-hidden transition-all"
         >
@@ -560,10 +592,11 @@ export const FloatingAIAssistant: React.FC<FloatingAIAssistantProps> = ({
 
       {/* Floating Launcher Button (Bottom-Right) */}
       <button
+        ref={launcherRef}
         id="floating-ai-launcher-btn"
         type="button"
         onClick={() => setIsOpen((prev) => !prev)}
-        className="fixed bottom-20 lg:bottom-5 right-3 sm:right-5 z-45 min-h-[44px] min-w-[44px] flex items-center gap-2 pl-2 pr-2 sm:pr-4 py-1.5 bg-slate-950 hover:bg-slate-900 text-white rounded-full shadow-xl shadow-slate-950/30 border border-amber-400/50 transition-all active:scale-95 cursor-pointer group"
+        className="fixed bottom-[84px] lg:bottom-5 right-3 sm:right-5 z-45 min-h-[44px] min-w-[44px] flex items-center gap-2 pl-2 pr-2 sm:pr-4 py-1.5 bg-slate-950 hover:bg-slate-900 text-white rounded-full shadow-xl shadow-slate-950/30 border border-amber-400/50 transition-all active:scale-95 cursor-pointer group"
         title="Poser une question à ThiBoost AI"
         aria-label="Ouvrir l'assistant ThiBoost AI"
       >

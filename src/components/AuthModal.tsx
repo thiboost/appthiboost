@@ -17,12 +17,15 @@ import {
   Key,
   Mail,
   RefreshCw,
+  Zap,
+  Check,
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
 import {
   auth,
   googleProvider,
   signInWithPopup,
+  signOut,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
   updateProfile,
@@ -41,6 +44,7 @@ import { persistActiveSessionAcrossDevices } from '../services/deviceSyncService
 import {
   authFetch,
   setInMemorySessionToken,
+  setInMemoryFirebaseToken,
   exchangeFirebaseUserForServerSession,
 } from '../lib/authSession';
 
@@ -299,10 +303,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [adminSetupPassword, setAdminSetupPassword] = useState('');
   const [adminSetupConfirm, setAdminSetupConfirm] = useState('');
 
-  // Synchronize initial mode when modal opens
+  // Synchronize initial mode when modal opens and pre-fill remembered identifier
   useEffect(() => {
     if (isOpen) {
       setMode(initialMode);
+      if (initialMode !== 'signin') {
+        setAuthChannel('phone');
+      }
       setError(null);
       setSuccessMsg(null);
       setAdminNeedsSetup(false);
@@ -312,6 +319,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         const savedRef = localStorage.getItem('thiboost_pending_referral');
         if (savedRef) {
           setReferralCodeInput(savedRef.toUpperCase());
+        }
+        const rememberedId = localStorage.getItem('thiboost_last_login_identifier');
+        if (rememberedId && !phoneNumber && (initialMode === 'signin' || initialMode === 'reset_secret')) {
+          setPhoneNumber(rememberedId);
         }
       } catch (e) {
         console.warn('Storage read notice:', e);
@@ -330,6 +341,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setAdminSetupConfirm('');
     }
   }, [isOpen, initialMode]);
+
+  useEffect(() => {
+    if (!isOpen || mandatory) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, mandatory, onClose]);
 
   if (!isOpen) return null;
 
@@ -458,7 +478,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          identifier: phoneNumber.trim() || 'paulgoliath79@gmail.com',
+          identifier: phoneNumber.trim() || '681356639',
           password: adminSetupPassword,
           confirmPassword: adminSetupConfirm,
         }),
@@ -468,11 +488,21 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         throw new Error(data?.error || 'Impossible de configurer l’accès administrateur.');
       }
 
+      // Save permanent admin session FIRST so signOut(auth) firing onAuthStateChanged cannot clear it
+      setInMemoryFirebaseToken(null);
       if (data.token) {
         setInMemorySessionToken(data.token);
       }
 
       const masterAccount = data.account as UserAccount;
+      try {
+        localStorage.setItem('thiboost_phone_user_session', JSON.stringify(masterAccount));
+      } catch {}
+
+      if (auth.currentUser) {
+        await signOut(auth).catch(() => {});
+      }
+
       try {
         const safeProfile = {
           uid: masterAccount.uid,
@@ -485,7 +515,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           lastLoginAt: new Date().toISOString(),
         };
         setDoc(doc(db, 'users', masterAccount.uid), safeProfile, { merge: true }).catch(() => {});
-        localStorage.setItem('thiboost_phone_user_session', JSON.stringify(masterAccount));
         window.dispatchEvent(new CustomEvent('thiboost_phone_login', { detail: masterAccount }));
         persistActiveSessionAcrossDevices(masterAccount);
       } catch {}
@@ -503,31 +532,47 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
-  // Helper: checks Firestore collections across all phone variants to reject duplicates
+  // Helper: checks Firestore collections across all phone variants in parallel to reject real duplicates
   const findExistingPhoneInFirestore = async (variants: string[], plusVariants: string[]) => {
-    for (const variant of variants) {
-      try {
-        const regSnap = await getDoc(doc(db, 'phone_registry', variant));
-        if (regSnap.exists()) return regSnap.data() || { registered: true };
-      } catch {}
-      try {
-        const pSnap = await getDoc(doc(db, 'phone_accounts', variant));
-        if (pSnap.exists()) {
-          const d = pSnap.data();
+    const uniqueVars = Array.from(new Set(variants.filter(Boolean))).slice(0, 6);
+    const variantChecks = await Promise.all(
+      uniqueVars.map(async (variant) => {
+        const [pRes, uRes] = await Promise.allSettled([
+          getDoc(doc(db, 'phone_accounts', variant)),
+          getDoc(doc(db, 'users', `phone_${variant}`)),
+        ]);
+
+        if (pRes.status === 'fulfilled' && pRes.value.exists()) {
+          const d = pRes.value.data();
           if (d?.uid || d?.phoneNumber || d?.phoneClean || d?.password) return d;
         }
-      } catch {}
-      try {
-        const uSnap = await getDoc(doc(db, 'users', `phone_${variant}`));
-        if (uSnap.exists()) {
-          const d = uSnap.data();
+        if (uRes.status === 'fulfilled' && uRes.value.exists()) {
+          const d = uRes.value.data();
           if (d?.uid || d?.phoneNumber || d?.phoneClean || d?.password) return d;
         }
-      } catch {}
-    }
-    if (variants.length > 0 && variants.length <= 10) {
+
+        // Verify referenced user doc exists before treating phone_registry as taken (ignores deleted orphans)
+        try {
+          const regSnap = await getDoc(doc(db, 'phone_registry', variant));
+          if (regSnap.exists()) {
+            const refUid = regSnap.data()?.uid || regSnap.data()?.uidRef;
+            if (refUid && typeof refUid === 'string' && refUid !== `phone_${variant}`) {
+              const refSnap = await getDoc(doc(db, 'users', refUid));
+              if (refSnap.exists()) return refSnap.data();
+            }
+          }
+        } catch {}
+
+        return null;
+      })
+    );
+
+    const directMatch = variantChecks.find(Boolean);
+    if (directMatch) return directMatch;
+
+    if (uniqueVars.length > 0 && uniqueVars.length <= 10) {
       try {
-        const qClean = query(collection(db, 'users'), where('phoneClean', 'in', variants));
+        const qClean = query(collection(db, 'users'), where('phoneClean', 'in', uniqueVars));
         const sClean = await getDocs(qClean);
         if (!sClean.empty) return sClean.docs[0].data();
       } catch {}
@@ -557,7 +602,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       if (!isEmailInput && rawClean.length < 6) {
         throw new Error('Veuillez renseigner un numéro de téléphone mobile valide ou votre adresse email.');
       }
-      if (isEmailInput && !rawInput.includes('.')) {
+      if (isEmailInput && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(rawInput)) {
         throw new Error('Veuillez renseigner une adresse email valide.');
       }
 
@@ -576,13 +621,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         new Set([fullInternational, ...allCheckVariants.map((v) => `+${v}`)].filter(Boolean))
       );
 
-      // 👑 SUPER ADMIN ACCESS (Verified strictly on server with hashed passcode, never hardcoded)
-      const isSuperAdminEmail = isEmailInput && rawInput.toLowerCase() === 'paulgoliath79@gmail.com';
+      // 👑 SOLE SUPER ADMIN ACCESS (phone 681356639 verified strictly on server with scrypt hash)
       const isSuperAdminPhone =
-        !isEmailInput && (cleanDigits.includes('690376452') || rawClean.includes('690376452'));
+        !isEmailInput && (phoneVariants.core9 === '681356639' || cleanDigits.endsWith('681356639') || rawClean.endsWith('681356639'));
 
-      if (isSuperAdminEmail || isSuperAdminPhone) {
-        if (mode === 'signup' && isSuperAdminPhone) {
+      if (isSuperAdminPhone) {
+        if (mode === 'signup') {
           setMode('signin');
           throw new Error('Ce numéro de téléphone est déjà réservé à un compte existant. Veuillez vous connecter.');
         }
@@ -611,28 +655,39 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           throw new Error(loginData?.error || 'Identifiant ou mot de passe incorrect.');
         }
 
+        // Save permanent Super Admin token & account FIRST so signOut(auth) firing onAuthStateChanged cannot clear or downgrade it
+        setInMemoryFirebaseToken(null);
         if (loginData.token) {
           setInMemorySessionToken(loginData.token);
         }
 
         const masterAccount = loginData.account as UserAccount;
+        try {
+          localStorage.setItem('thiboost_last_login_identifier', rawInput);
+          localStorage.setItem('thiboost_phone_user_session', JSON.stringify(masterAccount));
+        } catch {}
+
+        // Disconnect any lingering Firebase Google session so it cannot override the Super Admin session
+        if (auth.currentUser) {
+          await signOut(auth).catch(() => {});
+        }
+
         const now = new Date().toISOString();
         try {
           const safeDocPayload = {
             uid: masterAccount.uid,
-            email: masterAccount.email,
+            email: null,
             phoneNumber: masterAccount.phoneNumber,
             displayName: masterAccount.displayName,
             role: 'admin',
             isVIP: true,
             vipGrantedByAdmin: true,
-            phoneClean: '237690376452',
+            phoneClean: '237681356639',
             countryCode: '+237',
             accountType: 'master_admin',
             lastLoginAt: now,
           };
           setDoc(doc(db, 'users', masterAccount.uid), safeDocPayload, { merge: true }).catch(() => {});
-          localStorage.setItem('thiboost_phone_user_session', JSON.stringify(masterAccount));
           window.dispatchEvent(new CustomEvent('thiboost_phone_login', { detail: masterAccount }));
           persistActiveSessionAcrossDevices(masterAccount);
         } catch {}
@@ -640,34 +695,166 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         if (onPhoneAuthSuccess) onPhoneAuthSuccess(masterAccount);
         if (onAuthSuccessNavigate) onAuthSuccessNavigate();
 
-        setSuccessMsg('Connexion Super Administrateur réussie 👑 ! Bienvenue Paul Goliath.');
+        setSuccessMsg('Connexion Super Administrateur réussie 👑 ! Bienvenue Thibault.');
         setTimeout(() => onClose(), 500);
         return;
       }
 
-      // Standard Email sign-in (verified on server)
+      // Standard Email Signup & Sign-In (verified on server)
       if (isEmailInput) {
         const cleanEmail = rawInput.toLowerCase();
+
+        if (mode === 'signup') {
+          if (displayName.trim().length < 2) {
+            throw new Error('Veuillez renseigner votre nom ou pseudo (minimum 2 caractères).');
+          }
+          if (password !== confirmPassword) {
+            throw new Error('Les deux mots de passe ne correspondent pas.');
+          }
+
+          const refBy = (referralCodeInput || localStorage.getItem('thiboost_pending_referral') || '').trim().toUpperCase();
+          let registerRes: Response;
+          try {
+            registerRes = await authFetch('/api/auth/register', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                email: cleanEmail,
+                password,
+                confirmPassword,
+                displayName: displayName.trim(),
+                referralCode: refBy || undefined,
+              }),
+            });
+          } catch {
+            throw new Error('Connexion au serveur impossible pour le moment. Vérifiez votre connexion et réessayez.');
+          }
+          const registerData = await registerRes.json().catch(() => ({}));
+
+          if (registerRes.status === 409 || registerData?.duplicateEmail) {
+            setMode('signin');
+            throw new Error(
+              registerData?.error || 'Cette adresse e-mail est déjà utilisée par un compte existant. Veuillez vous connecter.'
+            );
+          }
+          if (!registerRes.ok || !registerData?.success || !registerData?.account) {
+            throw new Error(registerData?.error || 'Impossible de créer le compte pour le moment. Veuillez réessayer.');
+          }
+
+          setInMemoryFirebaseToken(null);
+          if (registerData.token) {
+            setInMemorySessionToken(registerData.token);
+          }
+
+          const serverAccount = registerData.account as UserAccount;
+          const uid = serverAccount.uid;
+          const now = new Date().toISOString();
+          const resolvedRole =
+            serverAccount.role === 'sub_admin'
+              ? 'sub_admin'
+              : await resolveEffectiveUserRole({
+                  uid,
+                  email: cleanEmail,
+                  phoneNumber: null,
+                  role: serverAccount.role,
+                });
+
+          const personalAccountData: UserAccount = {
+            ...serverAccount,
+            uid,
+            email: cleanEmail,
+            displayName: serverAccount.displayName || displayName.trim() || cleanEmail.split('@')[0],
+            role: resolvedRole,
+            walletBalanceUSD: Number(serverAccount.walletBalanceUSD || 0.0),
+            createdAt: serverAccount.createdAt || now,
+          };
+
+          try {
+            localStorage.setItem('thiboost_last_login_identifier', cleanEmail);
+            localStorage.setItem('thiboost_phone_user_session', JSON.stringify(personalAccountData));
+          } catch {}
+
+          if (auth.currentUser) {
+            await signOut(auth).catch(() => {});
+          }
+
+          const safeDocPayload = {
+            ...personalAccountData,
+            isPhoneAuth: false,
+            accountType: 'email_database',
+            storageType: 'firestore_donnees',
+            lastLoginAt: now,
+          };
+          await setDoc(doc(db, 'users', uid), safeDocPayload, { merge: true }).catch(() => {});
+
+          try {
+            window.dispatchEvent(new CustomEvent('thiboost_phone_login', { detail: personalAccountData }));
+            persistActiveSessionAcrossDevices(personalAccountData);
+          } catch {}
+
+          if (onPhoneAuthSuccess) onPhoneAuthSuccess(personalAccountData);
+          if (onAuthSuccessNavigate) onAuthSuccessNavigate();
+
+          setSuccessMsg(`Compte créé avec succès pour ${cleanEmail} ! Synchronisation active.`);
+          setTimeout(() => {
+            onClose();
+            window.dispatchEvent(new CustomEvent('thiboost_account_registered', { detail: personalAccountData }));
+          }, 600);
+          return;
+        }
+
         const emailLoginRes = await authFetch('/api/auth/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ identifier: cleanEmail, password }),
         });
         const emailLoginData = await emailLoginRes.json().catch(() => ({}));
+
+        if (emailLoginRes.status === 403 && emailLoginData?.needsIdentityCheck) {
+          setMode('reset_secret');
+          setResetOption('forgot');
+          throw new Error(
+            emailLoginData?.error ||
+              'Ce compte existant nécessite une vérification de sécurité. Confirmez votre nom ou code parrainage pour définir un mot de passe.'
+          );
+        }
+
         if (!emailLoginRes.ok || !emailLoginData?.success || !emailLoginData?.account) {
           if (emailLoginRes.status === 404 || emailLoginData?.notFound) {
             setMode('signup');
+            setConfirmPassword(password);
           }
           throw new Error(emailLoginData?.error || 'Mot de passe ou code secret incorrect pour cette adresse e-mail.');
         }
 
+        setInMemoryFirebaseToken(null);
         if (emailLoginData.token) {
           setInMemorySessionToken(emailLoginData.token);
         }
         const verifiedEmailAccount = emailLoginData.account as UserAccount;
+        try {
+          localStorage.setItem('thiboost_last_login_identifier', cleanEmail);
+          localStorage.setItem('thiboost_phone_user_session', JSON.stringify(verifiedEmailAccount));
+        } catch {}
+
+        if (auth.currentUser) {
+          await signOut(auth).catch(() => {});
+        }
+
+        const now = new Date().toISOString();
+        setDoc(
+          doc(db, 'users', verifiedEmailAccount.uid),
+          {
+            uid: verifiedEmailAccount.uid,
+            email: verifiedEmailAccount.email || cleanEmail,
+            displayName: verifiedEmailAccount.displayName,
+            role: verifiedEmailAccount.role,
+            lastLoginAt: now,
+          },
+          { merge: true }
+        ).catch(() => {});
 
         try {
-          localStorage.setItem('thiboost_phone_user_session', JSON.stringify(verifiedEmailAccount));
           window.dispatchEvent(new CustomEvent('thiboost_phone_login', { detail: verifiedEmailAccount }));
           persistActiveSessionAcrossDevices(verifiedEmailAccount);
         } catch {}
@@ -682,25 +869,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
       const phoneDocRef = doc(db, 'phone_accounts', cleanDigits);
       const guardVariants = allCheckVariants;
-      const preGuardCheck = await checkPhoneAccessGuard(guardVariants);
-      if (preGuardCheck.blocked) {
-        throw new Error('Numéro de téléphone ou mot de passe incorrect.');
-      }
 
       if (mode === 'signup') {
+        if (displayName.trim().length < 2) {
+          throw new Error('Veuillez renseigner votre nom ou pseudo (minimum 2 caractères).');
+        }
         if (password !== confirmPassword) {
           throw new Error('Les deux mots de passe ne correspondent pas.');
         }
 
-        // 1. Check Firestore across phone_registry, phone_accounts & users (rejects ANY match even without password field)
+        // 1. Check Firestore across phone_accounts & users (ignores orphaned phone_registry docs)
         const existingPhoneData = await findExistingPhoneInFirestore(allCheckVariants, allPlusVariants);
-        const postGuardCheck = await checkPhoneAccessGuard(
-          guardVariants,
-          existingPhoneData ? [existingPhoneData] : []
-        );
-        if (postGuardCheck.blocked) {
-          throw new Error('Numéro de téléphone ou mot de passe incorrect.');
-        }
         if (existingPhoneData) {
           setMode('signin');
           throw new Error(
@@ -710,18 +889,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
         // 2. Atomic Server Registration (withPhoneLock + phone_registry.json + Firestore REST check -> 409 on conflict)
         const refBy = (referralCodeInput || localStorage.getItem('thiboost_pending_referral') || '').trim().toUpperCase();
-        const registerRes = await authFetch('/api/auth/register', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            phoneNumber,
-            countryCode: selectedCountryCode,
-            password,
-            confirmPassword,
-            displayName: displayName.trim(),
-            referralCode: refBy || undefined,
-          }),
-        });
+        let registerRes: Response;
+        try {
+          registerRes = await authFetch('/api/auth/register', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              phoneNumber,
+              countryCode: selectedCountryCode,
+              password,
+              confirmPassword,
+              displayName: displayName.trim(),
+              referralCode: refBy || undefined,
+            }),
+          });
+        } catch {
+          throw new Error('Connexion au serveur impossible pour le moment. Vérifiez votre connexion et réessayez.');
+        }
         const registerData = await registerRes.json().catch(() => ({}));
 
         if (registerRes.status === 409 || registerData?.duplicatePhone) {
@@ -731,9 +915,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           );
         }
         if (!registerRes.ok || !registerData?.success || !registerData?.account) {
-          throw new Error(registerData?.error || 'Erreur lors de la création du compte.');
+          throw new Error(registerData?.error || 'Impossible de créer le compte pour le moment. Veuillez réessayer.');
         }
 
+        setInMemoryFirebaseToken(null);
         if (registerData.token) {
           setInMemorySessionToken(registerData.token);
         }
@@ -743,12 +928,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         const now = new Date().toISOString();
 
         // Check resolved effective role (e.g. pre-appointed sub_admin)
-        const resolvedRole = await resolveEffectiveUserRole({
-          uid,
-          email: serverAccount.email || null,
-          phoneNumber: fullInternational,
-          role: serverAccount.role,
-        });
+        const resolvedRole =
+          serverAccount.role === 'sub_admin'
+            ? 'sub_admin'
+            : await resolveEffectiveUserRole({
+                uid,
+                email: serverAccount.email || null,
+                phoneNumber: fullInternational,
+                role: serverAccount.role,
+              });
 
         const personalAccountData: UserAccount = {
           ...serverAccount,
@@ -759,6 +947,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           walletBalanceUSD: Number(serverAccount.walletBalanceUSD || 0.0),
           createdAt: serverAccount.createdAt || now,
         };
+
+        try {
+          localStorage.setItem('thiboost_last_login_identifier', fullInternational);
+          localStorage.setItem('thiboost_phone_user_session', JSON.stringify(personalAccountData));
+        } catch {}
+
+        if (auth.currentUser) {
+          await signOut(auth).catch(() => {});
+        }
 
         // Never store plaintext password in Firestore!
         const safeDocPayload = {
@@ -775,14 +972,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         await setDoc(phoneDocRef, safeDocPayload, { merge: true }).catch(() => {});
         for (const variant of allCheckVariants) {
           setDoc(doc(db, 'phone_registry', variant), {
-            registered: true,
+            uid,
             uidRef: uid,
+            registered: true,
             createdAt: now,
           }).catch(() => {});
         }
 
         try {
-          localStorage.setItem('thiboost_phone_user_session', JSON.stringify(personalAccountData));
           window.dispatchEvent(new CustomEvent('thiboost_phone_login', { detail: personalAccountData }));
           persistActiveSessionAcrossDevices(personalAccountData);
         } catch {}
@@ -798,7 +995,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           window.dispatchEvent(new CustomEvent('thiboost_account_registered', { detail: personalAccountData }));
         }, 600);
       } else {
-        // Mode 'signin': Server-Verified Login (handles scrypt hashing, legacy migration & lockouts)
+        // Mode 'signin': Enforce brute-force guard strictly on sign-in, never during signup
+        const preGuardCheck = await checkPhoneAccessGuard(guardVariants);
+        if (preGuardCheck.blocked) {
+          throw new Error('Numéro de téléphone ou mot de passe incorrect.');
+        }
+        // Server-Verified Login (handles scrypt hashing, identity check & lockouts)
         const loginRes = await authFetch('/api/auth/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -819,6 +1021,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           );
         }
 
+        if (loginRes.status === 403 && loginData?.needsIdentityCheck) {
+          setMode('reset_secret');
+          setResetOption('forgot');
+          throw new Error(
+            loginData?.error ||
+              'Suite à la mise à jour de sécurité, confirmez votre nom ou code parrainage pour définir votre mot de passe.'
+          );
+        }
+
         if (loginRes.status === 401 || loginRes.status === 429) {
           await recordPhoneAccessFailure(guardVariants, `phone_${cleanDigits}`, false);
           throw new Error(loginData?.error || 'Numéro de téléphone ou mot de passe incorrect.');
@@ -828,26 +1039,39 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           throw new Error(loginData?.error || 'Une erreur est survenue lors de la connexion.');
         }
 
+        setInMemoryFirebaseToken(null);
         if (loginData.token) {
           setInMemorySessionToken(loginData.token);
         }
 
         const verifiedAccount = loginData.account as UserAccount;
         const activeUid = verifiedAccount.uid || `phone_${cleanDigits}`;
-        await clearPhoneAccessGuard(guardVariants, activeUid);
-
-        const preResolvedRole = await resolveEffectiveUserRole({
-          uid: activeUid,
-          email: verifiedAccount.email || null,
-          phoneNumber: verifiedAccount.phoneNumber || fullInternational,
-          role: verifiedAccount.role,
-        });
+        const preResolvedRole: 'user' | 'admin' | 'sub_admin' =
+          verifiedAccount.role === 'sub_admin'
+            ? 'sub_admin'
+            : await resolveEffectiveUserRole({
+                uid: activeUid,
+                email: verifiedAccount.email || null,
+                phoneNumber: verifiedAccount.phoneNumber || fullInternational,
+                role: verifiedAccount.role,
+              });
 
         const finalAccount: UserAccount = {
           ...verifiedAccount,
           uid: activeUid,
           role: preResolvedRole,
         };
+
+        try {
+          localStorage.setItem('thiboost_last_login_identifier', finalAccount.phoneNumber || fullInternational);
+          localStorage.setItem('thiboost_phone_user_session', JSON.stringify(finalAccount));
+        } catch {}
+
+        if (auth.currentUser) {
+          await signOut(auth).catch(() => {});
+        }
+
+        await clearPhoneAccessGuard(guardVariants, activeUid);
 
         // Sync non-sensitive profile fields cleanly (NO plaintext password field!)
         const now = new Date().toISOString();
@@ -866,7 +1090,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         ).catch(() => {});
 
         try {
-          localStorage.setItem('thiboost_phone_user_session', JSON.stringify(finalAccount));
           window.dispatchEvent(new CustomEvent('thiboost_phone_login', { detail: finalAccount }));
           persistActiveSessionAcrossDevices(finalAccount);
         } catch {}
@@ -971,8 +1194,30 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setSuccessMsg(null);
     setLoading(true);
     try {
+      const pendingRef = (
+        referralCodeInput ||
+        localStorage.getItem('thiboost_pending_referral') ||
+        ''
+      )
+        .trim()
+        .toUpperCase();
+      if (pendingRef) {
+        try {
+          localStorage.setItem('thiboost_pending_referral', pendingRef);
+        } catch {}
+      }
+
+      // Clear any previous non-Firebase (Admin / phone / email) session so Google login starts cleanly isolated
+      await authFetch('/api/auth/clear-session', { method: 'POST' }).catch(() => {});
+      setInMemorySessionToken(null);
+      try {
+        localStorage.removeItem('thiboost_phone_user_session');
+        localStorage.removeItem('thiboost_current_phone_user');
+        sessionStorage.removeItem('thiboost_admin_active_tab');
+      } catch {}
+
       const cred = await signInWithPopup(auth, googleProvider);
-      const exchanged = await exchangeFirebaseUserForServerSession(cred.user);
+      const exchanged = await exchangeFirebaseUserForServerSession(cred.user, pendingRef || null);
 
       // Duplicate phone protection when linking Google phoneNumber
       if (cred.user.phoneNumber) {
@@ -986,12 +1231,34 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         }
       }
 
-      const userAccount =
-        exchanged.account ||
-        (await initUserDoc(cred.user.uid, cred.user.email, cred.user.displayName, cred.user.phoneNumber));
+      const googleDisplayName =
+        cred.user.displayName?.trim() ||
+        (cred.user.email ? cred.user.email.split('@')[0] : 'Membre ThiBoost');
+      const firestoreAccount = await initUserDoc(
+        cred.user.uid,
+        cred.user.email,
+        googleDisplayName,
+        cred.user.phoneNumber
+      );
+
+      const userAccount: UserAccount = exchanged.account
+        ? {
+            ...firestoreAccount,
+            ...exchanged.account,
+            walletBalanceUSD: Math.max(
+              Number(exchanged.account.walletBalanceUSD || 0),
+              Number(firestoreAccount.walletBalanceUSD || 0)
+            ),
+            referralCode: firestoreAccount.referralCode || exchanged.account.referralCode,
+            referredBy: firestoreAccount.referredBy || exchanged.account.referredBy || pendingRef || undefined,
+          }
+        : firestoreAccount;
 
       // Save user session locally for instant recognition
       try {
+        if (userAccount.email) {
+          localStorage.setItem('thiboost_last_login_identifier', userAccount.email);
+        }
         localStorage.setItem('thiboost_phone_user_session', JSON.stringify(userAccount));
         window.dispatchEvent(new CustomEvent('thiboost_phone_login', { detail: userAccount }));
         persistActiveSessionAcrossDevices(userAccount);
@@ -1034,7 +1301,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       }
       if (errCode === 'auth/unauthorized-domain' || errMessage.includes('auth/unauthorized-domain')) {
         setAuthChannel('phone');
-        setError('L’authentification par Numéro Mobile a été sélectionnée pour une connexion instantanée sur ce domaine.');
+        setError(
+          `Ce domaine (${window.location.hostname}) n’est pas encore autorisé dans Firebase Auth pour Google Sign-In. Utilisez votre numéro mobile ou ajoutez ce domaine dans la console Firebase.`
+        );
+        return;
+      }
+      if (errCode === 'auth/operation-not-allowed' || errMessage.includes('auth/operation-not-allowed')) {
+        setError('La connexion Google n’est pas encore activée dans Firebase Authentication. Utilisez votre numéro mobile en attendant.');
         return;
       }
       setError(err?.message || 'Échec de l’authentification Google. Vous pouvez utiliser votre Numéro Mobile.');
@@ -1046,10 +1319,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   return (
     <div
       id="auth-modal-overlay"
+      onClick={() => {
+        if (!mandatory) onClose();
+      }}
       className="fixed inset-0 z-[70] overflow-y-auto flex items-center justify-center p-3 sm:p-4 bg-slate-950/75 backdrop-blur-xs animate-in fade-in duration-200"
     >
       <div
         id="auth-modal-card"
+        onClick={(e) => e.stopPropagation()}
         className="relative w-full max-w-md my-auto max-h-[92dvh] overflow-y-auto bg-white rounded-3xl shadow-2xl border border-slate-200"
       >
         {/* Top Header Graphic */}
@@ -1070,14 +1347,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </div>
           <h2 className="text-xl font-black tracking-tight text-white">
             {mode === 'signup'
-              ? 'Inscription & Création de Compte'
+              ? 'Créer votre compte'
               : mode === 'reset_secret'
               ? 'Modifier mon Code Secret'
               : 'Connexion Espace Client'}
           </h2>
           <p className="text-xs text-amber-200/90 mt-1">
             {mode === 'signup'
-              ? 'Inscrivez-vous en 10 secondes avec votre numéro mobile ou votre compte Google'
+              ? 'Inscription rapide avec votre numéro mobile ou votre email'
               : mode === 'reset_secret'
               ? 'Définissez un nouveau code secret ou mot de passe pour vos appareils'
               : 'Accédez à votre portefeuille et vos commandes en toute sécurité'}
@@ -1094,7 +1371,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 setMode('signin');
                 setError(null);
               }}
-              className={`flex-1 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer ${
+              className={`flex-1 min-h-[40px] py-2 text-xs font-bold rounded-xl transition-all cursor-pointer ${
                 mode === 'signin'
                   ? 'bg-white text-indigo-900 shadow-xs border border-slate-200/80 font-black'
                   : 'text-slate-500 hover:text-slate-800'
@@ -1107,9 +1384,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               type="button"
               onClick={() => {
                 setMode('signup');
+                setAuthChannel('phone');
                 setError(null);
               }}
-              className={`flex-1 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer ${
+              className={`flex-1 min-h-[40px] py-2 text-xs font-bold rounded-xl transition-all cursor-pointer ${
                 mode === 'signup'
                   ? 'bg-indigo-600 text-white shadow-xs border border-indigo-600 font-black'
                   : 'text-slate-500 hover:text-slate-800'
@@ -1137,59 +1415,25 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </div>
         )}
 
-        {/* Authentication Channel Selector: Numéro de Téléphone OU Google */}
-        <div className="grid grid-cols-2 p-2.5 gap-2 bg-slate-100/80 border-b border-slate-200">
-          <button
-            id="auth-channel-phone-btn"
-            type="button"
-            onClick={() => {
-              setAuthChannel('phone');
-              setError(null);
-            }}
-            className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl text-xs font-black transition-all cursor-pointer ${
-              authChannel === 'phone'
-                ? 'bg-white text-indigo-900 shadow-xs border border-slate-300 ring-2 ring-indigo-500/20'
-                : 'text-slate-600 hover:bg-white/60'
-            }`}
-          >
-            <Smartphone className="w-4 h-4 text-indigo-600 shrink-0" />
-            <span className="truncate">Numéro Mobile</span>
-          </button>
+        {/* Sign-in uses Numéro Mobile / Email + Mot de passe exclusively (Google button removed from sign-in view) */}
 
-          <button
-            id="auth-channel-google-btn"
-            type="button"
-            onClick={() => {
-              setAuthChannel('google');
-              setError(null);
-            }}
-            className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl text-xs font-black transition-all cursor-pointer ${
-              authChannel === 'google'
-                ? 'bg-white text-slate-900 shadow-xs border border-slate-300 ring-2 ring-indigo-500/20'
-                : 'text-slate-600 hover:bg-white/60'
-            }`}
-          >
-            <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
-              <path
-                fill="#4285F4"
-                d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"
-              />
-              <path
-                fill="#34A853"
-                d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.1-6.72-4.93H1.25v3.15C3.26 21.36 7.33 24 12 24z"
-              />
-              <path
-                fill="#FBBC05"
-                d="M5.28 14.27c-.25-.72-.38-1.49-.38-2.27s.13-1.55.38-2.27V6.58H1.25C.45 8.18 0 9.99 0 12s.45 3.82 1.25 5.42l4.03-3.15z"
-              />
-              <path
-                fill="#EA4335"
-                d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.33 0 3.26 2.64 1.25 6.58l4.03 3.15c.95-2.83 3.6-4.98 6.72-4.98z"
-              />
-            </svg>
-            <span className="truncate">Google</span>
-          </button>
-        </div>
+        {/* Compact Reassurance Strip (Sign-up only) */}
+        {mode === 'signup' && !adminNeedsSetup && (
+          <div className="grid grid-cols-3 divide-x divide-slate-200 bg-slate-50/90 border-b border-slate-200 text-center py-2.5 px-2">
+            <div className="flex flex-col items-center gap-0.5 px-1">
+              <Zap className="w-3.5 h-3.5 text-amber-500" />
+              <span className="text-[10px] font-bold text-slate-700 leading-tight">Actif en 10s</span>
+            </div>
+            <div className="flex flex-col items-center gap-0.5 px-1">
+              <Smartphone className="w-3.5 h-3.5 text-indigo-600" />
+              <span className="text-[10px] font-bold text-slate-700 leading-tight">Multi-appareils</span>
+            </div>
+            <div className="flex flex-col items-center gap-0.5 px-1">
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+              <span className="text-[10px] font-bold text-slate-700 leading-tight">100% sécurisé</span>
+            </div>
+          </div>
+        )}
 
         {/* Modal Body */}
         <div className="p-6 space-y-4">
@@ -1463,152 +1707,203 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </form>
           )}
 
-          {/* CHANNEL 1: SIMPLE PHONE NUMBER OR EMAIL + PASSWORD (MODE SIGNIN / SIGNUP) */}
-          {!adminNeedsSetup && mode !== 'reset_secret' && authChannel === 'phone' && (
-            <form onSubmit={handlePhonePasswordAuth} className="space-y-3.5 animate-in fade-in duration-200">
-              {/* Contact (Phone or Email) Input */}
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Numéro de Téléphone Mobile ou Email
-                </label>
-                <div className="flex gap-2">
-                  {!phoneNumber.includes('@') && (
-                    <div className="relative w-36 shrink-0 animate-in fade-in">
-                      <select
-                        id="auth-phone-country-select"
-                        value={selectedCountryCode}
-                        onChange={(e) => setSelectedCountryCode(e.target.value)}
-                        className="w-full appearance-none pl-2.5 pr-7 py-2.5 text-xs font-bold bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 text-slate-900 cursor-pointer"
-                      >
-                        {COUNTRY_CODES.map((c) => (
-                          <option key={c.code} value={c.code}>
-                            {c.flag} {c.code}
-                          </option>
-                        ))}
-                      </select>
-                      <ChevronDown className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    </div>
-                  )}
-
-                  <div className="relative flex-1">
-                    {phoneNumber.includes('@') ? (
-                      <Mail className="w-4 h-4 text-indigo-600 absolute left-3 top-1/2 -translate-y-1/2" />
-                    ) : (
-                      <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                    )}
-                    <input
-                      id="auth-phone-number-input"
-                      type={phoneNumber.includes('@') ? 'email' : 'text'}
-                      required
-                      value={phoneNumber}
-                      onChange={(e) => setPhoneNumber(e.target.value)}
-                      placeholder="Numéro de téléphone ou email"
-                      className="w-full pl-9 pr-3 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 font-bold text-slate-900"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* Password Input */}
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Mot de Passe
-                </label>
-                <div className="relative">
-                  <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    id="auth-phone-password-input"
-                    type={showPassword ? 'text' : 'password'}
-                    required
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder={mode === 'signup' ? 'Au moins 6 caractères' : 'Votre mot de passe'}
-                    className="w-full pl-9 pr-10 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 font-medium text-slate-900"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword(!showPassword)}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer p-1"
-                  >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-
-                {/* Secret code modification shortcut */}
-                {mode === 'signin' && (
-                  <div className="flex items-center justify-between pt-1.5">
-                    <span className="text-[11px] text-slate-400 font-medium">Accès sécurisé</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMode('reset_secret');
-                        setError(null);
-                        setSuccessMsg(null);
-                      }}
-                      className="text-xs font-bold text-indigo-600 hover:text-indigo-800 hover:underline cursor-pointer flex items-center gap-1"
-                    >
-                      <Key className="w-3.5 h-3.5 text-amber-500" />
-                      <span>Modifier mon code secret ?</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {/* Extra fields only for signup */}
-              {mode === 'signup' && (
+          {/* CHANNEL 1: SIMPLE PHONE NUMBER OR EMAIL + PASSWORD (SIGN-IN & REDESIGNED SIGN-UP) */}
+          {!adminNeedsSetup && mode !== 'reset_secret' && (
+            <form onSubmit={handlePhonePasswordAuth} className="space-y-4 animate-in fade-in duration-200">
+              {mode === 'signup' ? (
                 <>
-                  {/* Confirm Password */}
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
-                      Confirmer le Mot de Passe
-                    </label>
-                    <div className="relative">
-                      <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                      <input
-                        id="auth-phone-confirm-password-input"
-                        type={showConfirmPassword ? 'text' : 'password'}
-                        required
-                        value={confirmPassword}
-                        onChange={(e) => setConfirmPassword(e.target.value)}
-                        placeholder="Répétez votre mot de passe"
-                        className="w-full pl-9 pr-10 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 font-medium text-slate-900"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowConfirmPassword(!showConfirmPassword)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer p-1"
+                  {/* 1. Nom ou pseudo (OBLIGATOIRE) */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label htmlFor="auth-phone-displayname-input" className="text-xs font-extrabold text-slate-800">
+                        Nom ou pseudo <span className="text-rose-500">*</span>
+                      </label>
+                      <span
+                        className={`text-[10px] font-semibold ${
+                          displayName.trim().length >= 2 ? 'text-emerald-600' : 'text-slate-400'
+                        }`}
                       >
-                        {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
+                        {displayName.trim().length >= 2 ? 'Valide' : 'Obligatoire (min. 2 car.)'}
+                      </span>
                     </div>
-                  </div>
-
-                  {/* Name or Pseudo (Optional) */}
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
-                      Nom ou Pseudo (Optionnel)
-                    </label>
                     <div className="relative">
                       <UserIcon className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                       <input
                         id="auth-phone-displayname-input"
                         type="text"
+                        autoComplete="name"
+                        required
+                        minLength={2}
                         value={displayName}
-                        onChange={(e) => setDisplayName(e.target.value)}
-                        placeholder="Votre nom ou pseudo"
-                        className="w-full pl-9 pr-3.5 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 font-medium text-slate-900"
+                        onChange={(e) => {
+                          setDisplayName(e.target.value);
+                          if (error) setError(null);
+                        }}
+                        placeholder="Votre nom complet ou pseudo"
+                        className="w-full min-h-[44px] pl-9 pr-3 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400"
                       />
                     </div>
                   </div>
 
-                  {/* Referral Code (Optional) */}
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="text-xs font-bold text-slate-700">
-                        Code Parrainage (Optionnel)
+                  {/* 2. Identifiant principal */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label htmlFor="auth-phone-number-input" className="text-xs font-extrabold text-slate-800">
+                        Numéro Mobile ou Email <span className="text-rose-500">*</span>
                       </label>
-                      <span className="text-[9px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.2 rounded">
-                        +10% Bonus
+                      <span className="text-[10px] font-semibold text-indigo-600">
+                        {phoneNumber.includes('@') ? 'Email détecté' : `Mobile ${selectedCountryCode}`}
+                      </span>
+                    </div>
+                    <div className="flex gap-2">
+                      {!phoneNumber.includes('@') && (
+                        <div className="relative w-[112px] shrink-0">
+                          <select
+                            id="auth-phone-country-select"
+                            value={selectedCountryCode}
+                            onChange={(e) => setSelectedCountryCode(e.target.value)}
+                            className="w-full min-h-[44px] appearance-none pl-2.5 pr-6 py-2.5 text-xs font-bold bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 text-slate-900 cursor-pointer"
+                          >
+                            {COUNTRY_CODES.map((c) => (
+                              <option key={c.code} value={c.code}>
+                                {c.flag} {c.code}
+                              </option>
+                            ))}
+                          </select>
+                          <ChevronDown className="w-3.5 h-3.5 text-slate-400 absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        </div>
+                      )}
+
+                      <div className="relative flex-1 min-w-0">
+                        {phoneNumber.includes('@') ? (
+                          <Mail className="w-4 h-4 text-indigo-600 absolute left-3 top-1/2 -translate-y-1/2" />
+                        ) : (
+                          <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                        )}
+                        <input
+                          id="auth-phone-number-input"
+                          type={phoneNumber.includes('@') ? 'email' : 'text'}
+                          autoComplete="username"
+                          required
+                          value={phoneNumber}
+                          onChange={(e) => {
+                            setPhoneNumber(e.target.value);
+                            if (error) setError(null);
+                          }}
+                          placeholder="6XX XXX XXX ou nom@email.com"
+                          className="w-full min-h-[44px] pl-9 pr-3 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 2. Mot de passe & Confirmation (grille 2 colonnes sur écran moyen+) */}
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label htmlFor="auth-phone-password-input" className="block text-xs font-extrabold text-slate-800 mb-1">
+                          Mot de passe
+                        </label>
+                        <div className="relative">
+                          <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                          <input
+                            id="auth-phone-password-input"
+                            type={showPassword ? 'text' : 'password'}
+                            autoComplete="new-password"
+                            required
+                            value={password}
+                            onChange={(e) => {
+                              setPassword(e.target.value);
+                              if (error) setError(null);
+                            }}
+                            placeholder="Min. 6 car."
+                            className="w-full min-h-[44px] pl-9 pr-9 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 font-medium text-slate-900 placeholder:text-slate-400"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowPassword(!showPassword)}
+                            aria-label={showPassword ? 'Masquer le mot de passe' : 'Afficher le mot de passe'}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer p-1"
+                          >
+                            {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label htmlFor="auth-phone-confirm-password-input" className="block text-xs font-extrabold text-slate-800 mb-1">
+                          Confirmer
+                        </label>
+                        <div className="relative">
+                          <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                          <input
+                            id="auth-phone-confirm-password-input"
+                            type={showConfirmPassword ? 'text' : 'password'}
+                            autoComplete="new-password"
+                            required
+                            value={confirmPassword}
+                            onChange={(e) => {
+                              setConfirmPassword(e.target.value);
+                              if (error) setError(null);
+                            }}
+                            placeholder="Répéter"
+                            className={`w-full min-h-[44px] pl-9 pr-9 py-2.5 text-sm bg-slate-50 border rounded-xl focus:bg-white focus:outline-none focus:ring-2 font-medium text-slate-900 placeholder:text-slate-400 ${
+                              confirmPassword && password !== confirmPassword
+                                ? 'border-rose-300 focus:border-rose-500 focus:ring-rose-500/20'
+                                : confirmPassword && password === confirmPassword && password.length >= 6
+                                ? 'border-emerald-300 focus:border-emerald-500 focus:ring-emerald-500/20'
+                                : 'border-slate-200 focus:border-indigo-500 focus:ring-indigo-500/20'
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowConfirmPassword(!showConfirmPassword)}
+                            aria-label={showConfirmPassword ? 'Masquer la confirmation' : 'Afficher la confirmation'}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer p-1"
+                          >
+                            {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Live inline password validation hints */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-[11px]">
+                      <span
+                        className={`inline-flex items-center gap-1 font-semibold ${
+                          password.length >= 6 ? 'text-emerald-600' : 'text-slate-400'
+                        }`}
+                      >
+                        <Check className={`w-3 h-3 ${password.length >= 6 ? 'opacity-100' : 'opacity-40'}`} />
+                        <span>6 caractères minimum</span>
+                      </span>
+                      {confirmPassword && (
+                        <span
+                          className={`inline-flex items-center gap-1 font-semibold ${
+                            password === confirmPassword ? 'text-emerald-600' : 'text-rose-600'
+                          }`}
+                        >
+                          {password === confirmPassword ? (
+                            <>
+                              <Check className="w-3 h-3" />
+                              <span>Identiques</span>
+                            </>
+                          ) : (
+                            <span>Mots de passe différents</span>
+                          )}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* 4. Code parrain facultatif */}
+                  <div className="pt-3 border-t border-slate-100 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <label htmlFor="auth-phone-referral-input" className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                        Code parrain (facultatif)
+                      </label>
+                      <span className="text-[10px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded">
+                        Bonus parrainage +10%
                       </span>
                     </div>
                     <div className="relative">
@@ -1618,125 +1913,46 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                         type="text"
                         value={referralCodeInput}
                         onChange={(e) => setReferralCodeInput(e.target.value.toUpperCase())}
-                        placeholder="Code de parrainage (facultatif)"
-                        className="w-full pl-9 pr-3.5 py-2 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 font-mono font-bold text-slate-900 uppercase"
+                        placeholder="Ex : TB-12345"
+                        className="w-full min-h-[44px] pl-9 pr-3 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 font-mono font-bold text-slate-900 uppercase placeholder:font-sans placeholder:font-normal placeholder:normal-case placeholder:text-slate-400"
                       />
                     </div>
                   </div>
-                </>
-              )}
 
-              {/* Action Button */}
-              <button
-                id="auth-phone-submit-btn"
-                type="submit"
-                disabled={loading}
-                className="w-full py-3.5 px-4 bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-700 hover:to-indigo-800 text-white text-sm font-black rounded-xl shadow-md shadow-indigo-600/20 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50 active:scale-[0.98] mt-2"
-              >
-                {loading ? (
-                  <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                ) : mode === 'signup' ? (
-                  <>
-                    <UserCheck className="w-4 h-4" />
-                    <span>Créer mon Compte Immédiatement</span>
-                  </>
-                ) : (
-                  <>
-                    <span>Se Connecter</span>
-                    <ArrowRight className="w-4 h-4" />
-                  </>
-                )}
-              </button>
+                  {/* Primary Signup CTA */}
+                  <button
+                    id="auth-phone-submit-btn"
+                    type="submit"
+                    disabled={loading}
+                    className="w-full min-h-[46px] py-3.5 px-4 bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-700 hover:to-indigo-800 text-white text-sm font-black rounded-xl shadow-md shadow-indigo-600/20 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50 active:scale-[0.98]"
+                  >
+                    {loading ? (
+                      <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                    ) : (
+                      <>
+                        <UserCheck className="w-4 h-4" />
+                        <span>Créer mon compte</span>
+                        <ArrowRight className="w-4 h-4" />
+                      </>
+                    )}
+                  </button>
 
-              <div className="relative flex items-center justify-center my-3">
-                <div className="border-t border-slate-200 w-full" />
-                <span className="bg-white px-2.5 text-[11px] font-bold text-slate-400 uppercase tracking-wider shrink-0">
-                  ou
-                </span>
-                <div className="border-t border-slate-200 w-full" />
-              </div>
-
-              <button
-                id="auth-phone-quick-google-btn"
-                type="button"
-                onClick={handleGoogleSignIn}
-                disabled={loading}
-                className="w-full py-3 px-4 bg-white hover:bg-slate-50 text-slate-700 hover:text-slate-900 text-xs font-bold rounded-xl border border-slate-300 shadow-xs flex items-center justify-center gap-2.5 transition cursor-pointer active:scale-[0.98] disabled:opacity-50"
-              >
-                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
-                  <path
-                    fill="#4285F4"
-                    d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.1-6.72-4.93H1.25v3.15C3.26 21.36 7.33 24 12 24z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M5.28 14.27c-.25-.72-.38-1.49-.38-2.27s.13-1.55.38-2.27V6.58H1.25C.45 8.18 0 9.99 0 12s.45 3.82 1.25 5.42l4.03-3.15z"
-                  />
-                  <path
-                    fill="#EA4335"
-                    d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.33 0 3.26 2.64 1.25 6.58l4.03 3.15c.95-2.83 3.6-4.98 6.72-4.98z"
-                  />
-                </svg>
-                <span>{mode === 'signup' ? "S'inscrire avec Google" : "Continuer avec Google"}</span>
-              </button>
-            </form>
-          )}
-
-          {/* CHANNEL 2: GOOGLE */}
-          {authChannel === 'google' && (
-            <div className="space-y-4 text-center py-2 animate-in fade-in duration-200">
-              <div className="p-4 bg-slate-50 border border-slate-200/80 rounded-2xl space-y-2 text-left">
-                <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
-                  <ShieldCheck className="w-4 h-4 text-indigo-600" />
-                  <span>Compte Google 100% Sécurisé</span>
-                </div>
-                <p className="text-xs text-slate-500 leading-relaxed">
-                  {mode === 'signup'
-                    ? 'Inscrivez-vous directement avec votre compte Google. Votre profil et votre portefeuille sécurisé sont immédiatement créés.'
-                    : 'Connectez-vous directement avec votre compte Google. Votre profil et votre portefeuille sécurisé sont immédiatement synchronisés.'}
-                </p>
-              </div>
-
-              {mode === 'signup' && (
-                <div className="text-left">
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-xs font-bold text-slate-700">
-                      Code Parrainage (Optionnel)
-                    </label>
-                    <span className="text-[9px] font-bold text-amber-800 bg-amber-100 px-1 py-0.2 rounded">
-                      +10% Bonus
+                  <div className="relative flex items-center justify-center my-1">
+                    <div className="border-t border-slate-200 w-full" />
+                    <span className="bg-white px-2.5 text-[11px] font-bold text-slate-400 uppercase tracking-wider shrink-0">
+                      ou
                     </span>
+                    <div className="border-t border-slate-200 w-full" />
                   </div>
-                  <div className="relative">
-                    <Gift className="w-4 h-4 text-amber-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      id="auth-google-referral"
-                      type="text"
-                      value={referralCodeInput}
-                      onChange={(e) => setReferralCodeInput(e.target.value.toUpperCase())}
-                      placeholder="Code de parrainage (facultatif)"
-                      className="w-full pl-10 pr-3.5 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 transition-all font-mono font-bold text-slate-900 uppercase"
-                    />
-                  </div>
-                </div>
-              )}
 
-              <button
-                id="auth-google-direct-btn"
-                type="button"
-                onClick={handleGoogleSignIn}
-                disabled={loading}
-                className="w-full py-3.5 px-5 bg-white hover:bg-slate-50 text-slate-800 text-sm font-black rounded-2xl border border-slate-300 shadow-md flex items-center justify-center gap-3 transition-all cursor-pointer active:scale-95 disabled:opacity-50"
-              >
-                {loading ? (
-                  <div className="w-5 h-5 border-2 border-slate-400 border-t-indigo-600 rounded-full animate-spin" />
-                ) : (
-                  <>
-                    <svg className="w-5 h-5" viewBox="0 0 24 24">
+                  <button
+                    id="auth-signup-google-btn"
+                    type="button"
+                    onClick={handleGoogleSignIn}
+                    disabled={loading}
+                    className="w-full min-h-[44px] py-3 px-4 bg-white hover:bg-slate-50 text-slate-700 hover:text-slate-900 text-xs font-bold rounded-xl border border-slate-300 shadow-xs flex items-center justify-center gap-2.5 transition cursor-pointer active:scale-[0.98] disabled:opacity-50"
+                  >
+                    <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
                       <path
                         fill="#4285F4"
                         d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"
@@ -1754,11 +1970,125 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                         d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.33 0 3.26 2.64 1.25 6.58l4.03 3.15c.95-2.83 3.6-4.98 6.72-4.98z"
                       />
                     </svg>
-                    <span>{mode === 'signup' ? "S'inscrire avec Google" : "Continuer avec Google"}</span>
-                  </>
-                )}
-              </button>
-            </div>
+                    <span>S'inscrire avec Google</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  {/* Contact (Phone or Email) Input */}
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Numéro de Téléphone Mobile ou Email
+                    </label>
+                    <div className="flex gap-2">
+                      {!phoneNumber.includes('@') && (
+                        <div className="relative w-36 shrink-0 animate-in fade-in">
+                          <select
+                            id="auth-phone-country-select"
+                            value={selectedCountryCode}
+                            onChange={(e) => setSelectedCountryCode(e.target.value)}
+                            className="w-full appearance-none pl-2.5 pr-7 py-2.5 text-xs font-bold bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 text-slate-900 cursor-pointer"
+                          >
+                            {COUNTRY_CODES.map((c) => (
+                              <option key={c.code} value={c.code}>
+                                {c.flag} {c.code}
+                              </option>
+                            ))}
+                          </select>
+                          <ChevronDown className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        </div>
+                      )}
+
+                      <div className="relative flex-1">
+                        {phoneNumber.includes('@') ? (
+                          <Mail className="w-4 h-4 text-indigo-600 absolute left-3 top-1/2 -translate-y-1/2" />
+                        ) : (
+                          <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                        )}
+                        <input
+                          id="auth-phone-number-input"
+                          type={phoneNumber.includes('@') ? 'email' : 'text'}
+                          autoComplete="username"
+                          required
+                          value={phoneNumber}
+                          onChange={(e) => {
+                            setPhoneNumber(e.target.value);
+                            if (error) setError(null);
+                          }}
+                          placeholder="Numéro de téléphone ou email"
+                          className="w-full min-h-[44px] pl-9 pr-3 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 font-bold text-slate-900"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Password Input */}
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Mot de Passe
+                    </label>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        id="auth-phone-password-input"
+                        type={showPassword ? 'text' : 'password'}
+                        autoComplete="current-password"
+                        required
+                        value={password}
+                        onChange={(e) => {
+                          setPassword(e.target.value);
+                          if (error) setError(null);
+                        }}
+                        placeholder="Votre mot de passe"
+                        className="w-full min-h-[44px] pl-9 pr-10 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 font-medium text-slate-900"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword(!showPassword)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer p-1"
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+
+                    {/* Secret code modification shortcut */}
+                    <div className="flex items-center justify-between pt-1.5">
+                      <span className="text-[11px] text-slate-400 font-medium">Accès sécurisé</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMode('reset_secret');
+                          setError(null);
+                          setSuccessMsg(null);
+                        }}
+                        className="text-xs font-bold text-indigo-600 hover:text-indigo-800 hover:underline cursor-pointer flex items-center gap-1"
+                      >
+                        <Key className="w-3.5 h-3.5 text-amber-500" />
+                        <span>Modifier mon code secret ?</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Sign-In Submit */}
+                  <button
+                    id="auth-phone-submit-btn"
+                    type="submit"
+                    disabled={loading}
+                    className="w-full min-h-[44px] py-3.5 px-4 bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-700 hover:to-indigo-800 text-white text-sm font-black rounded-xl shadow-md shadow-indigo-600/20 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50 active:scale-[0.98] mt-2"
+                  >
+                    {loading ? (
+                      <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                    ) : (
+                      <>
+                        <span>Se Connecter</span>
+                        <ArrowRight className="w-4 h-4" />
+                      </>
+                    )}
+                  </button>
+
+                </>
+              )}
+            </form>
           )}
 
           {/* Quick toggle between Sign in & Sign up */}
@@ -1785,6 +2115,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   type="button"
                   onClick={() => {
                     setMode('signup');
+                    setAuthChannel('phone');
                     setError(null);
                   }}
                   className="font-bold text-indigo-600 hover:underline cursor-pointer"
@@ -1806,7 +2137,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     })
                   );
                 }}
-                className="w-full py-2 px-3 rounded-xl bg-slate-50 hover:bg-indigo-50/70 text-indigo-700 dark:text-indigo-400 text-xs font-bold transition flex items-center justify-center gap-2 border border-slate-200 hover:border-indigo-300 cursor-pointer"
+                className="w-full min-h-[44px] py-2 px-3 rounded-xl bg-slate-50 hover:bg-indigo-50/70 text-indigo-700 hover:text-indigo-900 text-xs font-bold transition flex items-center justify-center gap-2 border border-slate-200 hover:border-indigo-300 cursor-pointer"
               >
                 <Smartphone className="w-3.5 h-3.5 text-indigo-600" />
                 <span>Déjà inscrit sur un autre appareil ? Synchroniser</span>

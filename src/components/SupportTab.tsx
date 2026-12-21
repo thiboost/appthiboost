@@ -17,12 +17,14 @@ import {
   Check,
   RefreshCw,
   Wallet,
+  AlertCircle,
+  X,
 } from 'lucide-react';
 import { SupportTicket, SupportTicketMessage, UserAccount, WalletTransaction } from '../types';
 import { formatDate } from '../lib/formatters';
 import { db, collection, getDocs, doc, setDoc, getDoc, increment } from '../firebase';
 import { canonicalizeAndDeduplicateTransactions } from '../lib/transactionUtils';
-import { getPhoneVariants } from '../lib/subAdminUtils';
+import { getPhoneVariants, isSuperAdminAccount } from '../lib/subAdminUtils';
 import { PaymentIcon } from './PaymentIcon';
 import { authFetch } from '../lib/authSession';
 
@@ -53,10 +55,7 @@ export const SupportTab: React.FC<SupportTabProps> = ({
   // Admin / Admin Adjoint Fast Validation State in Support Tab
   const isAdminOrSubAdmin = Boolean(
     currentUser &&
-      (currentUser.role === 'sub_admin' ||
-        (!currentUser.uid.startsWith('phone_') &&
-          (currentUser.role === 'admin' ||
-            currentUser.email?.toLowerCase() === 'paulgoliath79@gmail.com')))
+      (isSuperAdminAccount(currentUser) || currentUser.role === 'sub_admin')
   );
   const [adminPendingTxns, setAdminPendingTxns] = useState<WalletTransaction[]>([]);
   const [validatingTxnId, setValidatingTxnId] = useState<string | null>(null);
@@ -71,7 +70,7 @@ export const SupportTab: React.FC<SupportTabProps> = ({
       ]);
       let list: WalletTransaction[] = [...transactions];
       if (apiRes?.ok) {
-        const data = await apiRes.json();
+        const data = await apiRes.json().catch(() => ({}));
         if (Array.isArray(data.transactions)) {
           list = [...list, ...data.transactions];
         }
@@ -120,7 +119,14 @@ export const SupportTab: React.FC<SupportTabProps> = ({
           targetEmail: txn.userEmail,
         }),
       });
-      await res.json().catch(() => ({}));
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        setValidationToast(
+          `❌ ${data?.error || 'Échec de validation serveur. Le paiement n’a pas été crédité.'}`
+        );
+        setTimeout(() => setValidationToast(null), 6000);
+        return;
+      }
 
       // Synchronisation directe Firestore transaction
       await setDoc(
@@ -195,6 +201,8 @@ export const SupportTab: React.FC<SupportTabProps> = ({
       setTimeout(() => setValidationToast(null), 6000);
     } catch (err: any) {
       console.error('Quick validation error:', err);
+      setValidationToast(`❌ Erreur réseau lors de la validation du paiement #${txn.id}.`);
+      setTimeout(() => setValidationToast(null), 6000);
     } finally {
       setValidatingTxnId(null);
     }
@@ -210,6 +218,8 @@ export const SupportTab: React.FC<SupportTabProps> = ({
 
   // Reply input
   const [replyText, setReplyText] = useState('');
+  const [sendingReply, setSendingReply] = useState(false);
+  const [ticketFeedback, setTicketFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // FAQ open/close
   const [openFaq, setOpenFaq] = useState<number | null>(null);
@@ -218,11 +228,18 @@ export const SupportTab: React.FC<SupportTabProps> = ({
 
   const handleCreateTicket = async (e: React.FormEvent) => {
     e.preventDefault();
+    setTicketFeedback(null);
     if (!currentUser) {
       if (onRequireAuth) onRequireAuth();
       return;
     }
-    if (!subject || !message) return;
+    if (!subject.trim() || !message.trim()) {
+      setTicketFeedback({
+        type: 'error',
+        text: 'Veuillez renseigner un sujet et un message détaillé.',
+      });
+      return;
+    }
     setSubmitting(true);
 
     try {
@@ -230,27 +247,39 @@ export const SupportTab: React.FC<SupportTabProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          subject,
+          subject: subject.trim(),
           category,
           priority,
-          orderId,
-          message,
+          orderId: orderId.trim(),
+          message: message.trim(),
           userId: currentUser?.uid,
           userEmail: currentUser?.email,
         }),
       });
 
-      const data = await res.json();
-      if (data.success) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && data.ticket) {
         onTicketCreated(data.ticket);
         setSelectedTicketId(data.ticket.id);
         setShowNewTicketModal(false);
         setSubject('');
         setMessage('');
         setOrderId('');
+        setTicketFeedback({
+          type: 'success',
+          text: `Votre ticket ${data.ticket.id} a bien été envoyé au support.`,
+        });
+      } else {
+        setTicketFeedback({
+          type: 'error',
+          text: data.error || 'Impossible de créer le ticket actuellement. Veuillez réessayer.',
+        });
       }
-    } catch (e) {
-      console.error(e);
+    } catch {
+      setTicketFeedback({
+        type: 'error',
+        text: 'Erreur réseau lors de la création du ticket. Veuillez réessayer.',
+      });
     } finally {
       setSubmitting(false);
     }
@@ -258,10 +287,11 @@ export const SupportTab: React.FC<SupportTabProps> = ({
 
   const handleSendReply = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!replyText.trim() || !activeTicket) return;
+    if (!replyText.trim() || !activeTicket || sendingReply) return;
 
-    const textToSend = replyText;
-    setReplyText('');
+    const textToSend = replyText.trim();
+    setSendingReply(true);
+    setTicketFeedback(null);
 
     try {
       const res = await authFetch(`/api/tickets/${encodeURIComponent(activeTicket.id)}/reply`, {
@@ -273,12 +303,23 @@ export const SupportTab: React.FC<SupportTabProps> = ({
           senderName: currentUser?.displayName || currentUser?.email || 'Client',
         }),
       });
-      const data = await res.json();
-      if (data.success) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setReplyText('');
         onTicketReply(activeTicket.id, textToSend);
+      } else {
+        setTicketFeedback({
+          type: 'error',
+          text: data.error || "Impossible d'envoyer votre réponse. Réessayez dans un instant.",
+        });
       }
-    } catch (e) {
-      console.error(e);
+    } catch {
+      setTicketFeedback({
+        type: 'error',
+        text: "Erreur réseau lors de l'envoi du message. Votre texte a été conservé.",
+      });
+    } finally {
+      setSendingReply(false);
     }
   };
 
@@ -338,7 +379,10 @@ export const SupportTab: React.FC<SupportTabProps> = ({
           </a>
 
           <button
-            onClick={() => setShowNewTicketModal(true)}
+            onClick={() => {
+              setTicketFeedback(null);
+              setShowNewTicketModal(true);
+            }}
             className="min-h-[44px] flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-bold shadow-xs transition active:scale-95 cursor-pointer"
           >
             <PlusCircle className="w-4 h-4 shrink-0" />
@@ -346,6 +390,33 @@ export const SupportTab: React.FC<SupportTabProps> = ({
           </button>
         </div>
       </div>
+
+      {ticketFeedback && !showNewTicketModal && (
+        <div
+          className={`rounded-2xl p-4 flex items-center justify-between gap-3 text-xs sm:text-sm font-semibold border shadow-xs ${
+            ticketFeedback.type === 'success'
+              ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+              : 'bg-rose-50 dark:bg-rose-950/60 border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+          }`}
+        >
+          <div className="flex items-center gap-2.5">
+            {ticketFeedback.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            )}
+            <span>{ticketFeedback.text}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setTicketFeedback(null)}
+            className="p-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+            aria-label="Fermer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* PANNEAU DE VALIDATION RAPIDE DES PAIEMENTS (ADMIN PRINCIPAL & ADMIN ADJOINT) */}
       {isAdminOrSubAdmin && (
@@ -392,9 +463,18 @@ export const SupportTab: React.FC<SupportTabProps> = ({
           </div>
 
           {validationToast && (
-            <div className="p-3 rounded-xl bg-emerald-950/90 border border-emerald-500/60 text-emerald-200 text-xs font-bold flex items-center justify-between">
+            <div
+              className={`p-3 rounded-xl border text-xs font-bold flex items-center justify-between ${
+                validationToast.startsWith('❌')
+                  ? 'bg-rose-950/90 border-rose-500/60 text-rose-200'
+                  : 'bg-emerald-950/90 border-emerald-500/60 text-emerald-200'
+              }`}
+            >
               <span>{validationToast}</span>
-              <button onClick={() => setValidationToast(null)} className="text-emerald-400 hover:text-white ml-2">
+              <button
+                onClick={() => setValidationToast(null)}
+                className={`${validationToast.startsWith('❌') ? 'text-rose-400' : 'text-emerald-400'} hover:text-white ml-2 cursor-pointer`}
+              >
                 ✕
               </button>
             </div>
@@ -559,10 +639,11 @@ export const SupportTab: React.FC<SupportTabProps> = ({
                 />
                 <button
                   type="submit"
-                  className="px-4 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1 shrink-0 transition cursor-pointer shadow-2xs"
+                  disabled={sendingReply || !replyText.trim()}
+                  className="px-4 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1 shrink-0 transition cursor-pointer shadow-2xs"
                 >
                   <Send className="w-4 h-4" />
-                  <span>Envoyer</span>
+                  <span>{sendingReply ? 'Envoi...' : 'Envoyer'}</span>
                 </button>
               </form>
             </div>
@@ -613,8 +694,14 @@ export const SupportTab: React.FC<SupportTabProps> = ({
 
       {/* Modal: New Ticket */}
       {showNewTicketModal && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-200 dark:border-slate-800 max-w-lg w-full shadow-2xl space-y-4">
+        <div
+          onClick={() => setShowNewTicketModal(false)}
+          className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-200 dark:border-slate-800 max-w-lg w-full shadow-2xl space-y-4"
+          >
             <div className="flex items-center justify-between pb-2 border-b border-slate-200 dark:border-slate-800">
               <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                 <LifeBuoy className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
@@ -629,6 +716,12 @@ export const SupportTab: React.FC<SupportTabProps> = ({
             </div>
 
             <form onSubmit={handleCreateTicket} className="space-y-3">
+              {ticketFeedback && ticketFeedback.type === 'error' && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-xs font-semibold flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{ticketFeedback.text}</span>
+                </div>
+              )}
               <div>
                 <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Sujet</label>
                 <input

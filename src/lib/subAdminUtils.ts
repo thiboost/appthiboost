@@ -23,6 +23,11 @@ export interface SubAdminRecord {
   updatedAt: string;
 }
 
+export const SUPER_ADMIN_UID = 'phone_237681356639';
+export const SUPER_ADMIN_CORE9 = '681356639';
+export const SUPER_ADMIN_PHONE = '+237681356639';
+export const SUPER_ADMIN_DISPLAY = '+237 681 356 639';
+
 /**
  * Extracts clean digits and all Cameroon / international phone variants
  * so that "690123456", "+237690123456", "237690123456", and "00237690123456"
@@ -275,6 +280,23 @@ export async function syncSubAdminRoleEverywhere(
   }
 }
 
+export function isSuperAdminIdentity(
+  account?: { uid?: string | null; email?: string | null; phoneNumber?: string | null } | null
+): boolean {
+  if (!account) return false;
+  const cleanUid = String(account.uid || '').trim().toLowerCase();
+  if (cleanUid === SUPER_ADMIN_UID.toLowerCase()) return true;
+  const phoneInfo = getPhoneVariants(cleanUid.startsWith('phone_') ? cleanUid : account.phoneNumber);
+  return phoneInfo.core9 === SUPER_ADMIN_CORE9;
+}
+
+export function isSuperAdminAccount(
+  account?: { uid?: string | null; email?: string | null; phoneNumber?: string | null; role?: string | null } | null
+): boolean {
+  if (!account || account.role !== 'admin') return false;
+  return isSuperAdminIdentity(account);
+}
+
 /**
  * Checks whether a user account has been granted `sub_admin` (or `admin`)
  * across the backend server and Firestore (`users` and `phone_accounts`),
@@ -289,8 +311,8 @@ export async function resolveEffectiveUserRole(account: {
   const isPhoneAccountUid = Boolean(account.uid && account.uid.toLowerCase().startsWith('phone_'));
   const cleanEmail = account.email ? account.email.trim().toLowerCase() : null;
 
-  // Sole Principal Admin: Paul Goliath (paulgoliath79@gmail.com)
-  if (!isPhoneAccountUid && cleanEmail === 'paulgoliath79@gmail.com') {
+  // Sole Principal Admin: phone account 681356639 (only when server-verified as admin)
+  if (isSuperAdminAccount(account)) {
     return 'admin';
   }
 
@@ -299,6 +321,7 @@ export async function resolveEffectiveUserRole(account: {
   );
 
   // 1. Check backend authoritative `/api/admin/sub-admins/check`
+  let serverExplicitlyConfirmedUser = false;
   try {
     const res = await authFetch('/api/admin/sub-admins/check', {
       method: 'POST',
@@ -312,24 +335,41 @@ export async function resolveEffectiveUserRole(account: {
     });
     if (res.ok) {
       const data = await res.json();
-      if (data.success && data.found) {
-        if (data.role === 'sub_admin') {
-          // Heal Firestore doc if needed
-          setDoc(doc(firestoreDb, 'users', account.uid), { role: 'sub_admin' }, { merge: true }).catch(() => {});
-          if (phoneInfo.internationalDigits) {
-            setDoc(
-              doc(firestoreDb, 'phone_accounts', phoneInfo.internationalDigits),
-              { role: 'sub_admin' },
-              { merge: true }
-            ).catch(() => {});
+      if (data.success && data.authenticated !== false) {
+        if (data.isSuperAdmin || (data.role === 'admin' && isSuperAdminIdentity(account))) {
+          return 'admin';
+        }
+        if (data.found) {
+          if (data.role === 'sub_admin') {
+            // Heal Firestore doc if needed
+            setDoc(doc(firestoreDb, 'users', account.uid), { role: 'sub_admin' }, { merge: true }).catch(() => {});
+            if (phoneInfo.internationalDigits) {
+              setDoc(
+                doc(firestoreDb, 'phone_accounts', phoneInfo.internationalDigits),
+                { role: 'sub_admin' },
+                { merge: true }
+              ).catch(() => {});
+            }
+            return 'sub_admin';
+          } else if (data.role === 'user') {
+            serverExplicitlyConfirmedUser = true;
           }
-          return 'sub_admin';
-        } else if (data.role === 'user') {
-          return 'user';
+        } else if (data.authenticated === true && data.found === false) {
+          serverExplicitlyConfirmedUser = true;
         }
       }
     }
   } catch (e) {}
+
+  // If the server check did not explicitly authenticate & confirm a downgrade, keep any existing privileged role
+  if (!serverExplicitlyConfirmedUser && (account.role === 'admin' || account.role === 'sub_admin')) {
+    if (account.role === 'admin' && isSuperAdminIdentity(account)) {
+      return 'admin';
+    }
+    if (account.role === 'sub_admin') {
+      return 'sub_admin';
+    }
+  }
 
   // 2. Check Firestore `users` and `phone_accounts` across exact phone variants or email
   try {
@@ -340,7 +380,7 @@ export async function resolveEffectiveUserRole(account: {
       if (dData?.role === 'sub_admin') {
         return 'sub_admin';
       }
-      if (!isPhoneAccountUid && dData?.role === 'admin' && cleanEmail === 'paulgoliath79@gmail.com') {
+      if (dData?.role === 'admin' && isSuperAdminIdentity(account)) {
         return 'admin';
       }
     }
@@ -379,5 +419,12 @@ export async function resolveEffectiveUserRole(account: {
     }
   } catch (e) {}
 
-  return 'user';
+  if (serverExplicitlyConfirmedUser) {
+    return 'user';
+  }
+  return account.role === 'admin' && isSuperAdminIdentity(account)
+    ? 'admin'
+    : account.role === 'sub_admin'
+    ? 'sub_admin'
+    : 'user';
 }

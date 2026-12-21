@@ -5,6 +5,11 @@ import crypto from 'crypto';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, FunctionDeclaration, Type, ThinkingLevel } from '@google/genai';
 import dotenv from 'dotenv';
+import {
+  getAppBuildId,
+  injectBuildIdIntoHtml,
+  stampServiceWorkerSource,
+} from './server/appVersion';
 import { INITIAL_SERVICES } from './src/data/servicesData';
 import { SMMOrder, SMMService, WalletTransaction, SupportTicket, Platform } from './src/types';
 import {
@@ -23,7 +28,6 @@ import {
   sendTestNotification,
   getPushStatus,
 } from './server/webPushService';
-import Stripe from 'stripe';
 import {
   AutoPaymentProviderId,
   AutoCheckoutRecord,
@@ -89,6 +93,7 @@ import {
 } from './server/enumoService';
 
 import {
+  RegisteredAccountRecord,
   canonicalizePhone,
   withPhoneLock,
   hashSecret,
@@ -105,6 +110,7 @@ import {
   verifySuperAdminPasscode,
   setSuperAdminPasscodeHash,
   checkPhoneExistsInFirestoreRest,
+  checkEmailExistsInFirestoreRest,
   verifyFirebaseIdToken,
   createSignedSessionToken,
   verifySignedSessionToken,
@@ -114,9 +120,9 @@ import {
   setSessionCookie,
   clearSessionCookie,
   getPublicSafeAccount,
-  SUPER_ADMIN_EMAIL,
   SUPER_ADMIN_UID,
   SUPER_ADMIN_PHONE,
+  SUPER_ADMIN_CORE9,
 } from './server/authSecurity';
 
 dotenv.config();
@@ -259,19 +265,6 @@ const writeRateLimiter = createRateLimiter(
   5 * 60 * 1000,
   'Trop d’opérations en peu de temps. Veuillez patienter quelques instants.'
 );
-
-// Lazy initialized Stripe Client (strictly from server environment variable)
-let stripeClient: Stripe | null = null;
-function getStripe(): Stripe | null {
-  const effectiveStripeKey = (process.env.STRIPE_SECRET_KEY || '').trim();
-  if (!effectiveStripeKey || (!effectiveStripeKey.startsWith('sk_') && !effectiveStripeKey.startsWith('rk_'))) {
-    return null;
-  }
-  if (!stripeClient) {
-    stripeClient = new Stripe(effectiveStripeKey);
-  }
-  return stripeClient;
-}
 
 app.use(
   express.json({
@@ -1009,14 +1002,37 @@ function getGeminiClient(): GoogleGenAI | null {
 
 // ----------------- SERVICE WORKER & WEB PUSH ROUTES -----------------
 
-// Explicit Service Worker serving route with required Service-Worker-Allowed header
+// Dynamic App Version Endpoints (strictly uncached so browsers detect every modification immediately)
+app.get(['/api/app/version', '/version.json'], (_req, res) => {
+  const buildId = getAppBuildId({
+    preferDistManifest: process.env.NODE_ENV === 'production',
+  });
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  return res.json({ buildId });
+});
+
+// Explicit Service Worker serving route with required Service-Worker-Allowed header & stamped build ID
 app.get('/sw.js', (_req, res) => {
-  const swPath = path.resolve(process.cwd(), 'public', 'sw.js');
+  const distSwPath = path.resolve(process.cwd(), 'dist', 'sw.js');
+  const publicSwPath = path.resolve(process.cwd(), 'public', 'sw.js');
+  const swPath =
+    process.env.NODE_ENV === 'production' && fs.existsSync(distSwPath)
+      ? distSwPath
+      : publicSwPath;
   if (fs.existsSync(swPath)) {
+    const buildId = getAppBuildId({
+      preferDistManifest: process.env.NODE_ENV === 'production',
+    });
+    const rawSw = fs.readFileSync(swPath, 'utf8');
+    const stampedSw = stampServiceWorkerSource(rawSw, buildId);
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
     res.setHeader('Service-Worker-Allowed', '/');
-    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-    return res.sendFile(swPath);
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    return res.send(stampedSw);
   }
   return res.status(404).send('// Service worker not found');
 });
@@ -1056,23 +1072,29 @@ function resolveAuthoritativeRoleForIdentity(opts: {
   const cleanPhone = opts.phoneNumber ? String(opts.phoneNumber).trim() : null;
   const isPhoneUid = cleanUid.toLowerCase().startsWith('phone_');
 
-  // Super admin via HMAC session (authenticated against server passcode/scrypt) OR verified Firebase email
+  // Sole Super Admin: verified HMAC session for phone account 681356639 (authenticated against scrypt hash)
   if (
-    (opts.authSource === 'hmac_session' && isSuperAdminIdentifier({ uid: cleanUid, email: cleanEmail, phoneNumber: cleanPhone })) ||
-    (opts.authSource === 'firebase_jwt' && opts.emailVerified && cleanEmail === SUPER_ADMIN_EMAIL)
+    opts.authSource === 'hmac_session' &&
+    isSuperAdminIdentifier({ uid: cleanUid, phoneNumber: cleanPhone })
   ) {
     return { role: 'admin', isSuperAdmin: true };
   }
 
   const info = canonicalizePhone(cleanPhone || (isPhoneUid ? cleanUid : ''));
-  const subMatch = subAdminsStore.find(
-    (s) =>
-      s.role === 'sub_admin' &&
-      ((s.uid && cleanUid && s.uid.toLowerCase() === cleanUid.toLowerCase()) ||
-        (s.email && cleanEmail && !cleanEmail.endsWith('@thiboost.user') && s.email.toLowerCase() === cleanEmail) ||
-        (s.corePhone && info.core9 && s.corePhone === info.core9))
+  // Strictly separate regular/sub-admin identities from Super Admin
+  if (isSuperAdminIdentifier({ uid: cleanUid, email: cleanEmail, phoneNumber: cleanPhone })) {
+    return { role: 'user', isSuperAdmin: false };
+  }
+  const subMatch = subAdminsStore.find((s) =>
+    matchesSubAdminEntry(s, {
+      uid: cleanUid,
+      email: cleanEmail,
+      emailVerified: opts.authSource === 'firebase_jwt' ? Boolean(opts.emailVerified) : true,
+      phoneNumber: cleanPhone,
+      corePhone: info.core9 || null,
+    })
   );
-  if (subMatch) {
+  if (subMatch && subMatch.role === 'sub_admin') {
     return { role: 'sub_admin', isSuperAdmin: false };
   }
 
@@ -1092,7 +1114,7 @@ function getVerifiedCallerSync(req: express.Request): VerifiedCallerIdentity | n
   return {
     uid: payload.uid,
     email: payload.email,
-    emailVerified: Boolean(payload.email && payload.email === SUPER_ADMIN_EMAIL),
+    emailVerified: false,
     phoneNumber: payload.phoneNumber,
     displayName: payload.displayName,
     role: resolved.role,
@@ -1264,7 +1286,7 @@ app.post('/api/auth/check-phone', async (req, res) => {
   if (!info.cleanDigits || info.cleanDigits.length < 6) {
     return res.json({ success: true, exists: false });
   }
-  if (info.core9 === '690376452' || findRegisteredByPhone(info.cleanDigits)) {
+  if (info.core9 === SUPER_ADMIN_CORE9 || findRegisteredByPhone(info.cleanDigits)) {
     return res.json({ success: true, exists: true });
   }
   const subMatch = subAdminsStore.find((s) => s.corePhone && info.core9 && s.corePhone === info.core9);
@@ -1275,13 +1297,13 @@ app.post('/api/auth/check-phone', async (req, res) => {
   return res.json({ success: true, exists: Boolean(fsCheck.exists) });
 });
 
-// 0d. Atomic Server-Side Phone Registration (blocks ANY existing phone variant atomically)
+// 0d. Atomic Server-Side Registration (supports Phone + Password and Email + Password)
 app.post('/api/auth/register', authRateLimiter, async (req, res) => {
   try {
     const { phoneNumber, countryCode, password, confirmPassword, displayName, referralCode, email } = req.body || {};
-    const info = canonicalizePhone(String(phoneNumber || ''), String(countryCode || '+237'));
-    if (!info.cleanDigits || info.cleanDigits.length < 6) {
-      return res.status(400).json({ success: false, error: 'Veuillez renseigner un numéro de téléphone mobile valide.' });
+    const cleanDisplayName = String(displayName || '').trim();
+    if (cleanDisplayName.length < 2) {
+      return res.status(400).json({ success: false, error: 'Veuillez renseigner un nom ou pseudo (minimum 2 caractères).' });
     }
     const cleanPass = String(password || '');
     if (cleanPass.length < 6) {
@@ -1291,7 +1313,108 @@ app.post('/api/auth/register', authRateLimiter, async (req, res) => {
       return res.status(400).json({ success: false, error: 'Les deux mots de passe ne correspondent pas.' });
     }
 
-    const cleanEmail = email && String(email).includes('@') ? String(email).trim().toLowerCase() : null;
+    const rawPhoneStr = String(phoneNumber || '').trim();
+    const emailCandidate = String(email || (rawPhoneStr.includes('@') ? rawPhoneStr : '')).trim().toLowerCase();
+    const isEmailRegistration = Boolean(emailCandidate && !rawPhoneStr.replace(/\D/g, ''));
+    const isValidEmail = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(emailCandidate);
+
+    if (emailCandidate && !isValidEmail) {
+      return res.status(400).json({ success: false, error: 'Veuillez renseigner une adresse e-mail valide.' });
+    }
+
+    // Branch A: Email + Password registration (when no phone number is provided)
+    if (isEmailRegistration || (emailCandidate && rawPhoneStr.includes('@'))) {
+      if (isSuperAdminIdentifier({ email: emailCandidate })) {
+        return res.status(409).json({
+          success: false,
+          duplicateEmail: true,
+          error: 'Cette adresse e-mail est réservée à un compte existant. Veuillez vous connecter.',
+        });
+      }
+
+      const existingByEmail = findRegisteredByEmail(emailCandidate);
+      if (existingByEmail) {
+        return res.status(409).json({
+          success: false,
+          duplicateEmail: true,
+          error: 'Cette adresse e-mail est déjà utilisée par un compte existant. Veuillez vous connecter.',
+        });
+      }
+
+      const fsEmailCheck = await checkEmailExistsInFirestoreRest(emailCandidate);
+      if (fsEmailCheck.exists) {
+        upsertRegisteredAccount({
+          uid: fsEmailCheck.uid || `email_${crypto.createHash('sha256').update(emailCandidate).digest('hex').slice(0, 16)}`,
+          email: emailCandidate,
+          phoneNumber: fsEmailCheck.phoneNumber || null,
+          variants: [],
+          displayName: fsEmailCheck.displayName || emailCandidate.split('@')[0],
+          role: fsEmailCheck.role === 'sub_admin' ? 'sub_admin' : 'user',
+          referralCode: fsEmailCheck.referralCode,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        });
+        return res.status(409).json({
+          success: false,
+          duplicateEmail: true,
+          error: 'Cette adresse e-mail est déjà utilisée par un compte existant. Veuillez vous connecter.',
+        });
+      }
+
+      const uid = `email_${crypto.createHash('sha256').update(emailCandidate).digest('hex').slice(0, 16)}`;
+      const chosenName = cleanDisplayName;
+      const genRef = `TB-${uid.slice(-5).toUpperCase()}`;
+      const cleanRefBy = referralCode ? String(referralCode).trim().toUpperCase() : null;
+      const now = new Date().toISOString();
+      const subMatch = subAdminsStore.find(
+        (s) => s.role === 'sub_admin' && s.email && s.email.trim().toLowerCase() === emailCandidate
+      );
+
+      const saved = upsertRegisteredAccount({
+        uid,
+        phoneNumber: null,
+        phoneClean: null,
+        core9: null,
+        variants: [],
+        email: emailCandidate,
+        displayName: chosenName,
+        role: subMatch ? 'sub_admin' : 'user',
+        passwordHash: hashSecret(cleanPass),
+        isVIP: false,
+        referralCode: genRef,
+        referredBy: cleanRefBy,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      const { token } = createSignedSessionToken({
+        uid: saved.uid,
+        email: saved.email,
+        phoneNumber: null,
+        displayName: saved.displayName,
+        role: saved.role,
+      });
+      setSessionCookie(req, res, token);
+
+      return res.status(201).json({
+        success: true,
+        uid: saved.uid,
+        account: {
+          ...getPublicSafeAccount(saved),
+          walletBalanceUSD: getServerUserBalance(saved.uid),
+        },
+        token,
+        message: `Compte créé avec succès pour ${emailCandidate}.`,
+      });
+    }
+
+    // Branch B: Phone + Password registration
+    const info = canonicalizePhone(rawPhoneStr, String(countryCode || '+237'));
+    if (!info.cleanDigits || info.cleanDigits.length < 6) {
+      return res.status(400).json({ success: false, error: 'Veuillez renseigner un numéro de téléphone mobile valide ou une adresse e-mail.' });
+    }
+
+    const cleanEmail = emailCandidate && isValidEmail ? emailCandidate : null;
 
     const result = await withPhoneLock(info.allVariants, async () => {
       if (isSuperAdminIdentifier({ phoneNumber: info.formattedPlus })) {
@@ -1306,7 +1429,6 @@ app.post('/api/auth/register', authRateLimiter, async (req, res) => {
       }
       const fsCheck = await checkPhoneExistsInFirestoreRest(info.allVariants);
       if (fsCheck.exists) {
-        // Persist discovery into server registry so subsequent checks are instant
         upsertRegisteredAccount({
           uid: fsCheck.uid || `phone_${info.internationalDigits}`,
           phoneNumber: fsCheck.phoneNumber || info.formattedPlus,
@@ -1316,6 +1438,7 @@ app.post('/api/auth/register', authRateLimiter, async (req, res) => {
           email: fsCheck.email || null,
           displayName: fsCheck.displayName || `Membre ${info.formattedPlus}`,
           role: fsCheck.role === 'sub_admin' ? 'sub_admin' : 'user',
+          referralCode: fsCheck.referralCode,
           passwordHash: fsCheck.legacyPassword ? hashSecret(fsCheck.legacyPassword) : undefined,
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
@@ -1323,17 +1446,10 @@ app.post('/api/auth/register', authRateLimiter, async (req, res) => {
         return { conflict: true as const, status: 409, error: 'Ce numéro de téléphone est déjà utilisé par un compte existant. Veuillez vous connecter.' };
       }
 
-      const guardKeys = buildPhoneGuardKeys(info.allVariants);
-      for (const k of guardKeys) {
-        if (phoneGuardStore[k]?.lockedUntil > Date.now()) {
-          return { conflict: true as const, status: 429, error: 'Ce numéro est temporairement bloqué par sécurité.' };
-        }
-      }
-
       const subMatch = subAdminsStore.find((s) => s.role === 'sub_admin' && s.corePhone && info.core9 && s.corePhone === info.core9);
       const role: 'user' | 'sub_admin' = subMatch ? 'sub_admin' : 'user';
       const uid = `phone_${info.internationalDigits}`;
-      const chosenName = String(displayName || '').trim() || `Membre ${info.formattedPlus}`;
+      const chosenName = cleanDisplayName;
       const genRef = `TB-${info.internationalDigits.slice(-5).toUpperCase()}`;
       const cleanRefBy = referralCode ? String(referralCode).trim().toUpperCase() : null;
       const now = new Date().toISOString();
@@ -1422,9 +1538,9 @@ app.post('/api/auth/login', authRateLimiter, async (req, res) => {
       }
       const { token } = createSignedSessionToken({
         uid: SUPER_ADMIN_UID,
-        email: SUPER_ADMIN_EMAIL,
+        email: null,
         phoneNumber: SUPER_ADMIN_PHONE,
-        displayName: 'Paul Goliath (Admin Principal)',
+        displayName: 'Thibault (Admin Principal)',
         role: 'admin',
       });
       setSessionCookie(req, res, token);
@@ -1433,9 +1549,9 @@ app.post('/api/auth/login', authRateLimiter, async (req, res) => {
         token,
         account: {
           uid: SUPER_ADMIN_UID,
-          email: SUPER_ADMIN_EMAIL,
+          email: null,
           phoneNumber: SUPER_ADMIN_PHONE,
-          displayName: 'Paul Goliath (Admin Principal)',
+          displayName: 'Thibault (Admin Principal)',
           role: 'admin',
           walletBalanceUSD: Math.max(999, getServerUserBalance(SUPER_ADMIN_UID)),
           referralCode: 'TB-ADMIN',
@@ -1449,12 +1565,36 @@ app.post('/api/auth/login', authRateLimiter, async (req, res) => {
     // 2. Email user login
     if (isEmailInput) {
       const cleanEmail = rawInput.toLowerCase();
-      const rec = findRegisteredByEmail(cleanEmail);
-      if (!rec || !rec.passwordHash) {
+      let rec = findRegisteredByEmail(cleanEmail);
+      if (!rec) {
+        const fsEmail = await checkEmailExistsInFirestoreRest(cleanEmail);
+        if (fsEmail.exists) {
+          const now = new Date().toISOString();
+          rec = upsertRegisteredAccount({
+            uid: fsEmail.uid || `email_${crypto.createHash('sha256').update(cleanEmail).digest('hex').slice(0, 16)}`,
+            email: cleanEmail,
+            phoneNumber: fsEmail.phoneNumber || null,
+            variants: [],
+            displayName: fsEmail.displayName || cleanEmail.split('@')[0],
+            role: fsEmail.role === 'sub_admin' ? 'sub_admin' : 'user',
+            referralCode: fsEmail.referralCode,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+      }
+      if (!rec) {
         return res.status(404).json({
           success: false,
           notFound: true,
-          error: `Aucun compte enregistré avec l'adresse "${cleanEmail}". Utilisez Google ou votre numéro de téléphone.`,
+          error: `Aucun compte enregistré avec l'adresse "${cleanEmail}". Cliquez sur "S'inscrire" pour créer votre compte ou utilisez Google.`,
+        });
+      }
+      if (!rec.passwordHash) {
+        return res.status(403).json({
+          success: false,
+          needsIdentityCheck: true,
+          error: 'Ce compte existant utilise Google ou nécessite une vérification de sécurité. Confirmez votre nom ou code parrainage pour définir un mot de passe.',
         });
       }
       if (!verifySecret(cleanPass, rec.passwordHash)) {
@@ -1478,13 +1618,14 @@ app.post('/api/auth/login', authRateLimiter, async (req, res) => {
         role: resolved.role,
       });
       setSessionCookie(req, res, token);
+      const serverBal = await ensureServerUserBalanceHydrated(rec.uid);
       return res.json({
         success: true,
         token,
         account: {
           ...getPublicSafeAccount(rec),
           role: resolved.role,
-          walletBalanceUSD: getServerUserBalance(rec.uid),
+          walletBalanceUSD: serverBal,
         },
       });
     }
@@ -1519,6 +1660,7 @@ app.post('/api/auth/login', authRateLimiter, async (req, res) => {
           email: fsCheck.email || null,
           displayName: fsCheck.displayName || `Membre ${phoneInfo.formattedPlus}`,
           role: fsCheck.role === 'sub_admin' ? 'sub_admin' : 'user',
+          referralCode: fsCheck.referralCode,
           passwordHash: fsCheck.legacyPassword ? fsCheck.legacyPassword : undefined,
           createdAt: now,
           updatedAt: now,
@@ -1526,12 +1668,14 @@ app.post('/api/auth/login', authRateLimiter, async (req, res) => {
       }
     }
 
-    // Check if pre-appointed sub_admin without prior password claim
+    // If a pre-appointed sub_admin has no passwordHash yet, require identity verification instead of accepting any password
     if (!rec) {
-      const subMatch = subAdminsStore.find((s) => s.role === 'sub_admin' && s.corePhone && phoneInfo.core9 && s.corePhone === phoneInfo.core9);
+      const subMatch = subAdminsStore.find((s) =>
+        s.role === 'sub_admin' && s.corePhone && phoneInfo.core9 && s.corePhone === phoneInfo.core9
+      );
       if (subMatch) {
         const now = new Date().toISOString();
-        rec = upsertRegisteredAccount({
+        upsertRegisteredAccount({
           uid: subMatch.uid || `phone_${phoneInfo.internationalDigits}`,
           phoneNumber: subMatch.phoneNumber || phoneInfo.formattedPlus,
           phoneClean: phoneInfo.internationalDigits,
@@ -1540,9 +1684,13 @@ app.post('/api/auth/login', authRateLimiter, async (req, res) => {
           email: subMatch.email || null,
           displayName: subMatch.displayName || `Admin Adjoint ${phoneInfo.formattedPlus}`,
           role: 'sub_admin',
-          passwordHash: hashSecret(cleanPass),
           createdAt: now,
           updatedAt: now,
+        });
+        return res.status(403).json({
+          success: false,
+          needsIdentityCheck: true,
+          error: 'Ce compte adjoint nécessite une vérification d’identité pour définir son mot de passe.',
         });
       }
     }
@@ -1555,7 +1703,8 @@ app.post('/api/auth/login', authRateLimiter, async (req, res) => {
       });
     }
 
-    // If a pre-existing doc existed without passwordHash, check security; only migrate if it has legacyPassword matching OR has no password yet (admin-created shell)
+    // Require password verification; for legacy migrated accounts without a stored passwordHash,
+    // require identity verification (reset_secret) instead of letting any arbitrary password claim the account.
     if (rec.passwordHash) {
       if (!verifySecret(cleanPass, rec.passwordHash)) {
         // Record failure in phoneGuardStore
@@ -1576,8 +1725,12 @@ app.post('/api/auth/login', authRateLimiter, async (req, res) => {
         rec.passwordHash = hashSecret(cleanPass);
       }
     } else {
-      // First password claim for admin-precreated account
-      rec.passwordHash = hashSecret(cleanPass);
+      upsertRegisteredAccount(rec);
+      return res.status(403).json({
+        success: false,
+        needsIdentityCheck: true,
+        error: 'Suite à la mise à jour de sécurité, confirmez votre nom ou code parrainage pour définir votre mot de passe.',
+      });
     }
 
     upsertRegisteredAccount(rec);
@@ -1731,11 +1884,14 @@ app.post('/api/auth/reset-secret', authRateLimiter, async (req, res) => {
             error: 'Veuillez saisir votre nom complet, adresse e-mail ou code de parrainage enregistré pour vérifier votre identité.',
           });
         }
-        const storedName = String(rec.displayName || '').toLowerCase();
+        const stripAccents = (s: string) =>
+          s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+        const ansNorm = stripAccents(ans);
+        const storedName = stripAccents(String(rec.displayName || ''));
         const storedEmail = String(rec.email || '').toLowerCase();
         const storedRef = String(rec.referralCode || '').toLowerCase();
         const matches =
-          (storedName.length >= 3 && storedName.includes(ans)) ||
+          (storedName.length >= 3 && storedName.includes(ansNorm)) ||
           (storedEmail.length >= 3 && storedEmail.includes(ans)) ||
           (storedRef.length >= 3 && storedRef === ans);
         if (!matches) {
@@ -1766,9 +1922,139 @@ app.post('/api/auth/reset-secret', authRateLimiter, async (req, res) => {
   }
 });
 
+// 0g. Check whether the authenticated user already has a password configured
+app.get('/api/auth/password-status', async (req, res) => {
+  const caller = await resolveVerifiedCaller(req);
+  if (!caller) {
+    return res.status(401).json({ success: false, error: 'Authentification requise.' });
+  }
+  const candidateRec = findRegisteredByUid(caller.uid);
+  const rec =
+    candidateRec && !isSuperAdminIdentifier(candidateRec) && candidateRec.role !== 'admin'
+      ? candidateRec
+      : null;
+
+  const hasPassword = caller.isSuperAdmin
+    ? !isFirstRunAdminClaimRequired()
+    : Boolean(rec?.passwordHash);
+
+  return res.json({
+    success: true,
+    hasPassword,
+    identifier: caller.phoneNumber || caller.email || caller.uid,
+  });
+});
+
+// 0h. Authenticated password change (supports both existing password change and first-time password setup for Google users)
+app.post('/api/auth/change-password', authRateLimiter, async (req, res) => {
+  try {
+    const caller = await resolveVerifiedCaller(req);
+    if (!caller) {
+      return res.status(401).json({ success: false, error: 'Veuillez vous reconnecter pour modifier votre mot de passe.' });
+    }
+
+    const { currentPassword, newPassword, confirmNewPassword } = req.body || {};
+    const cleanCurrent = String(currentPassword || '');
+    const cleanNew = String(newPassword || '');
+    const cleanConfirm = String(confirmNewPassword ?? cleanNew);
+
+    if (cleanNew.length < 6) {
+      return res.status(400).json({ success: false, error: 'Le nouveau mot de passe doit comporter au moins 6 caractères.' });
+    }
+    if (cleanNew !== cleanConfirm) {
+      return res.status(400).json({ success: false, error: 'Les deux nouveaux mots de passe ne correspondent pas.' });
+    }
+
+    // Super Admin
+    if (caller.isSuperAdmin) {
+      if (!isFirstRunAdminClaimRequired()) {
+        if (!cleanCurrent) {
+          return res.status(400).json({ success: false, error: 'Veuillez saisir votre mot de passe actuel.' });
+        }
+        const check = verifySuperAdminPasscode(cleanCurrent);
+        if (!check.ok) {
+          return res.status(401).json({ success: false, error: 'Le mot de passe actuel est incorrect.' });
+        }
+      }
+      const adminRec = setSuperAdminPasscodeHash(cleanNew);
+      const { token } = createSignedSessionToken({
+        uid: adminRec.uid,
+        email: null,
+        phoneNumber: adminRec.phoneNumber,
+        displayName: adminRec.displayName,
+        role: 'admin',
+      });
+      setSessionCookie(req, res, token);
+      return res.json({
+        success: true,
+        token,
+        message: 'Votre mot de passe administrateur a été mis à jour avec succès.',
+      });
+    }
+
+    // Regular or sub-admin account: match strictly by authenticated caller.uid and never touch Super Admin
+    let rec = findRegisteredByUid(caller.uid);
+    if (rec && (isSuperAdminIdentifier(rec) || rec.role === 'admin')) {
+      return res.status(403).json({
+        success: false,
+        error: 'Action interdite : conflit d’identité détecté avec le compte administrateur principal.',
+      });
+    }
+
+    if (rec?.passwordHash) {
+      if (!cleanCurrent) {
+        return res.status(400).json({ success: false, error: 'Veuillez saisir votre mot de passe actuel.' });
+      }
+      if (!verifySecret(cleanCurrent, rec.passwordHash)) {
+        return res.status(401).json({ success: false, error: 'Le mot de passe actuel est incorrect.' });
+      }
+      rec.passwordHash = hashSecret(cleanNew);
+      rec.updatedAt = new Date().toISOString();
+      upsertRegisteredAccount(rec);
+    } else {
+      // Google-only or legacy account adding a password for the first time
+      const now = new Date().toISOString();
+      const phoneInfo = caller.phoneNumber ? canonicalizePhone(caller.phoneNumber) : null;
+      rec = upsertRegisteredAccount({
+        uid: rec?.uid || caller.uid,
+        phoneNumber: rec?.phoneNumber || phoneInfo?.formattedPlus || null,
+        phoneClean: rec?.phoneClean || phoneInfo?.internationalDigits || null,
+        core9: rec?.core9 || phoneInfo?.core9 || null,
+        variants: rec?.variants || phoneInfo?.allVariants || [],
+        email: rec?.email || caller.email || null,
+        displayName: rec?.displayName || caller.displayName || 'Membre ThiBoost',
+        role: caller.role === 'sub_admin' ? 'sub_admin' : 'user',
+        passwordHash: hashSecret(cleanNew),
+        isVIP: rec?.isVIP || false,
+        referralCode: rec?.referralCode || `TB-${caller.uid.slice(0, 6).toUpperCase()}`,
+        referredBy: rec?.referredBy || null,
+        createdAt: rec?.createdAt || now,
+        updatedAt: now,
+      });
+    }
+
+    const { token } = createSignedSessionToken({
+      uid: rec.uid,
+      email: rec.email,
+      phoneNumber: rec.phoneNumber,
+      displayName: rec.displayName,
+      role: rec.role,
+    });
+    setSessionCookie(req, res, token);
+
+    return res.json({
+      success: true,
+      token,
+      message: 'Votre mot de passe a été modifié avec succès !',
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Erreur lors de la modification du mot de passe.' });
+  }
+});
+
 // 1. Exchange verified Firebase ID Token OR verify existing HMAC session (NEVER trusts arbitrary client account objects)
 app.post('/api/auth/session', async (req, res) => {
-  const { firebaseIdToken, phoneNumberToLink } = req.body || {};
+  const { firebaseIdToken, phoneNumberToLink, referralCode } = req.body || {};
 
   if (typeof firebaseIdToken === 'string' && firebaseIdToken.trim().length > 20) {
     const fbUser = await verifyFirebaseIdToken(firebaseIdToken.trim());
@@ -1776,10 +2062,30 @@ app.post('/api/auth/session', async (req, res) => {
       return res.status(401).json({ success: false, error: 'Jeton Firebase invalide ou expiré.' });
     }
 
+    // Revoke any previous non-admin HMAC session belonging to a different UID.
+    // Never let a background Firebase JWT revoke an active permanent admin/sub_admin session
+    // (explicit Google sign-in clears the admin session via /api/auth/clear-session first).
+    const previousRawToken = extractRawSessionToken(req);
+    const previousPayload = verifySignedSessionToken(previousRawToken);
+    if (
+      previousPayload &&
+      previousPayload.uid.toLowerCase() !== fbUser.uid.toLowerCase() &&
+      previousPayload.role !== 'admin' &&
+      previousPayload.role !== 'sub_admin'
+    ) {
+      revokeSessionByToken(previousRawToken);
+    }
+
     const phoneSource = fbUser.phoneNumber || (typeof phoneNumberToLink === 'string' ? phoneNumberToLink : null);
     const phoneInfo = phoneSource ? canonicalizePhone(phoneSource) : null;
 
     if (phoneInfo && phoneInfo.cleanDigits.length >= 6) {
+      if (isSuperAdminIdentifier({ phoneNumber: phoneInfo.formattedPlus })) {
+        return res.status(403).json({
+          success: false,
+          error: 'Ce numéro de téléphone est réservé à l’Administrateur Principal et ne peut pas être lié à un compte client.',
+        });
+      }
       const conflictCheck = await withPhoneLock(phoneInfo.allVariants, async () => {
         const existingPhoneRec = findRegisteredByPhone(phoneInfo.cleanDigits);
         if (existingPhoneRec && existingPhoneRec.uid !== fbUser.uid) {
@@ -1808,6 +2114,10 @@ app.post('/api/auth/session', async (req, res) => {
 
     const now = new Date().toISOString();
     const existing = findRegisteredByUid(fbUser.uid);
+    const cleanRefBy =
+      typeof referralCode === 'string' && referralCode.trim().length >= 3
+        ? referralCode.trim().toUpperCase()
+        : null;
     const rec = upsertRegisteredAccount({
       uid: fbUser.uid,
       email: fbUser.email,
@@ -1820,7 +2130,7 @@ app.post('/api/auth/session', async (req, res) => {
       passwordHash: existing?.passwordHash,
       isVIP: existing?.isVIP,
       referralCode: existing?.referralCode || `TB-${fbUser.uid.slice(0, 6).toUpperCase()}`,
-      referredBy: existing?.referredBy || null,
+      referredBy: existing?.referredBy || cleanRefBy || null,
       createdAt: existing?.createdAt || now,
       updatedAt: now,
     });
@@ -1889,14 +2199,17 @@ app.get('/api/auth/session', async (req, res) => {
 
   const rawSessionToken = extractRawSessionToken(req);
   let token = rawSessionToken;
-  if (!token) {
-    token = createSignedSessionToken({
-      uid: caller.uid,
-      email: caller.email,
-      phoneNumber: caller.phoneNumber,
-      displayName: caller.displayName,
-      role: caller.role,
-    }).token;
+  const isAdminSession = caller.role === 'admin' || caller.role === 'sub_admin';
+  if (!token || isAdminSession) {
+    if (!token) {
+      token = createSignedSessionToken({
+        uid: caller.uid,
+        email: caller.email,
+        phoneNumber: caller.phoneNumber,
+        displayName: caller.displayName,
+        role: caller.role,
+      }).token;
+    }
     setSessionCookie(req, res, token);
   }
 
@@ -2508,18 +2821,45 @@ async function hydrateUsersFromFirestoreRest(idToken?: string, force = false): P
             (collectionId === 'phone_accounts' ? docId : rawUid.startsWith('phone_') ? rawUid : '');
           const phoneInfo = rawPhone ? canonicalizePhone(rawPhone) : null;
           const cleanEmail = extractStr(f.email)?.toLowerCase() || null;
-          const existingRec =
-            findRegisteredByUid(rawUid) ||
-            (phoneInfo?.cleanDigits ? findRegisteredByPhone(phoneInfo.cleanDigits) : null) ||
-            (cleanEmail ? findRegisteredByEmail(cleanEmail) : null);
 
-          const resolvedRoleRaw = extractStr(f.role);
-          const resolvedRole: 'user' | 'sub_admin' | 'admin' =
-            isSuperAdminIdentifier({ uid: rawUid, email: cleanEmail, phoneNumber: phoneInfo?.formattedPlus })
-              ? 'admin'
-              : resolvedRoleRaw === 'sub_admin'
-              ? 'sub_admin'
-              : existingRec?.role || 'user';
+          // Keep Super Admin strictly isolated from the client/user directory hydration
+          if (isSuperAdminIdentifier({ uid: rawUid, email: cleanEmail, phoneNumber: phoneInfo?.formattedPlus })) {
+            continue;
+          }
+
+          const byUid = findRegisteredByUid(rawUid);
+          const byPhone = phoneInfo?.cleanDigits ? findRegisteredByPhone(phoneInfo.cleanDigits) : null;
+          const byEmail = cleanEmail ? findRegisteredByEmail(cleanEmail) : null;
+          // Avoid merging a real user into a legacy `admin_*` record when UID differs
+          const isSafeCrossMatch = (candidate: RegisteredAccountRecord | null) =>
+            candidate &&
+            !(
+              candidate.uid.toLowerCase().startsWith('admin_') &&
+              candidate.uid.toLowerCase() !== rawUid.toLowerCase()
+            )
+              ? candidate
+              : null;
+          const existingRec = byUid || isSafeCrossMatch(byPhone) || isSafeCrossMatch(byEmail);
+
+          // Never assign role='admin' from Firestore and never auto-promote stale Firestore docs into subAdminsStore
+          const explicitSubAdmin = subAdminsStore.some((s) =>
+            s.role === 'sub_admin' &&
+            matchesSubAdminEntry(s, {
+              uid: rawUid,
+              email: cleanEmail,
+              phoneNumber: phoneInfo?.formattedPlus || null,
+              corePhone: phoneInfo?.core9 || null,
+            })
+          );
+          const resolvedRole: 'user' | 'sub_admin' = explicitSubAdmin ? 'sub_admin' : 'user';
+
+          const rawRefCode = extractStr(f.referralCode);
+          const safeRefCode =
+            rawRefCode && rawRefCode.toUpperCase() !== 'TB-ADMIN'
+              ? rawRefCode
+              : existingRec?.referralCode && existingRec.referralCode.toUpperCase() !== 'TB-ADMIN'
+              ? existingRec.referralCode
+              : undefined;
 
           const displayName =
             extractStr(f.displayName) ||
@@ -2540,7 +2880,7 @@ async function hydrateUsersFromFirestoreRest(idToken?: string, force = false): P
             role: resolvedRole,
             passwordHash: existingRec?.passwordHash,
             isVIP: extractBool(f.isVIP) || Boolean(existingRec?.isVIP),
-            referralCode: extractStr(f.referralCode) || existingRec?.referralCode,
+            referralCode: safeRefCode,
             referredBy: extractStr(f.referredBy) || existingRec?.referredBy || null,
             createdAt: extractStr(f.createdAt) || docObj.createTime || existingRec?.createdAt || new Date().toISOString(),
             updatedAt: docObj.updateTime || new Date().toISOString(),
@@ -2549,31 +2889,6 @@ async function hydrateUsersFromFirestoreRest(idToken?: string, force = false): P
           const bal = parseFirestoreNumberField(f.walletBalanceUSD);
           if (bal !== null && bal > 0 && getServerUserBalance(rec.uid) === 0) {
             setServerUserBalance(rec.uid, bal);
-          }
-
-          if (resolvedRole === 'sub_admin') {
-            const existsSub = subAdminsStore.some((s) =>
-              matchesSubAdminEntry(s, {
-                uid: rec.uid,
-                email: rec.email,
-                phoneNumber: rec.phoneNumber,
-                corePhone: rec.core9 || undefined,
-              })
-            );
-            if (!existsSub) {
-              subAdminsStore.push({
-                uid: rec.uid,
-                email: rec.email || null,
-                phoneNumber: rec.phoneNumber || null,
-                corePhone: rec.core9 || null,
-                displayName: rec.displayName,
-                role: 'sub_admin',
-                grantedBy: extractStr(f.subAdminGrantedBy) || 'Admin Principal',
-                grantedAt: extractStr(f.subAdminGrantedAt) || rec.createdAt,
-                updatedAt: rec.updatedAt,
-              });
-              subAdminsChanged = true;
-            }
           }
 
           importedCount++;
@@ -2840,10 +3155,10 @@ function executeDepositCrediting(
 
   walletBalanceUSD += finalCredited;
 
-  // If a specific userId was provided, credit that user's personal balance
+  // If a specific userId was provided, credit that user's personal balance atomically across aliases
   if (userId) {
-    const currentBal = userBalances.get(userId) || 0;
-    userBalances.set(userId, Number((currentBal + finalCredited).toFixed(2)));
+    const currentBal = getServerUserBalance(userId);
+    setServerUserBalance(userId, Number((currentBal + finalCredited).toFixed(4)));
   }
 
   const invoiceNumber = `INV-TBP-${Math.floor(1000 + Math.random() * 9000)}`;
@@ -2895,10 +3210,6 @@ const MANUAL_PAYMENTS_DISABLED_RESPONSE = {
 };
 
 app.post('/api/wallet/deposit', (_req, res) => {
-  res.status(410).json(MANUAL_PAYMENTS_DISABLED_RESPONSE);
-});
-
-app.post('/api/wallet/stripe-charge', (_req, res) => {
   res.status(410).json(MANUAL_PAYMENTS_DISABLED_RESPONSE);
 });
 
@@ -3046,8 +3357,12 @@ function getSafeAppBaseUrl(req: express.Request): string {
       // Ignore malformed origin header
     }
   }
-  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
-  const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').split(',')[0].trim();
+  const rawHost = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').split(',')[0].trim();
+  const isSafeHost = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost);
+  const host = isSafeHost ? rawHost : 'localhost:3000';
+  const isLocalHost = host.startsWith('localhost') || host.startsWith('127.0.0.1');
+  const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim().toLowerCase();
+  const proto = isLocalHost && rawProto === 'http' ? 'http' : 'https';
   return `${proto}://${host}`;
 }
 
@@ -3133,14 +3448,7 @@ app.post('/api/wallet/auto-checkout/create', writeRateLimiter, async (req, res) 
     if (!caller) return;
     const scopedUserId = getScopedUserIdForCaller(caller, rawUserId);
 
-    const validProviders: AutoPaymentProviderId[] = [
-      'saspay',
-      'stripe',
-      'fapshi',
-      'paystack',
-      'flutterwave',
-      'cinetpay',
-    ];
+    const validProviders: AutoPaymentProviderId[] = ['saspay'];
     if (!provider || !validProviders.includes(provider)) {
       return res.status(400).json({
         success: false,
@@ -3247,6 +3555,7 @@ async function handleVerifyCheckoutRequest(
   }
 
   if (rec.credited && rec.transaction) {
+    await ensureServerUserBalanceHydrated(rec.userId);
     return {
       statusCode: 200,
       body: {
@@ -3256,6 +3565,7 @@ async function handleVerifyCheckoutRequest(
         provider: rec.provider,
         providerName: rec.providerName,
         amountUSD: rec.totalCreditedUSD,
+        newBalanceUSD: Number(getServerUserBalance(rec.userId).toFixed(4)),
         transaction: rec.transaction,
       },
     };
@@ -3287,6 +3597,7 @@ async function handleVerifyCheckoutRequest(
     };
   }
 
+  await ensureServerUserBalanceHydrated(rec.userId);
   const finalized = await withUserWalletLock(rec.userId, async () =>
     finalizeAutoCheckoutCredit({
       checkout: rec,
@@ -3390,8 +3701,8 @@ app.post('/api/wallet/payments/webhook/:provider', async (req: any, res) => {
     }
   }
 
-  if (rawProvider === 'monetbil') {
-    return res.status(410).json({ received: false, error: 'Passerelle de dépôt retirée.' });
+  if (rawProvider !== 'saspay') {
+    return res.status(410).json({ received: false, error: 'Passerelle de paiement retirée ou non prise en charge.' });
   }
 
   const provider = rawProvider as AutoPaymentProviderId;
@@ -3404,105 +3715,7 @@ app.post('/api/wallet/payments/webhook/:provider', async (req: any, res) => {
     let amountXAF: number | undefined;
     let verified = false;
 
-    if (provider === 'stripe') {
-      const stripe = getStripe();
-      const whSecret = (process.env.STRIPE_WEBHOOK_SECRET || '').trim();
-      const sigHeader = String(req.headers['stripe-signature'] || '').trim();
-      if (!stripe || !whSecret || !sigHeader || !req.rawBody) {
-        return res.status(401).json({ received: false, error: 'Signature webhook Stripe manquante.' });
-      }
-      const event = stripe.webhooks.constructEvent(req.rawBody, sigHeader, whSecret);
-      if (event.type === 'checkout.session.completed') {
-        const session = event.data.object as any;
-        if (session?.payment_status === 'paid') {
-          checkoutId = session.metadata?.checkoutId;
-          providerRef = session.id;
-          platformTxId = session.id;
-          payerEmail = session.customer_details?.email || session.metadata?.userEmail;
-          amountUSD = Number(((session.amount_total || 0) / 100).toFixed(2));
-          verified = true;
-        }
-      }
-    } else if (provider === 'paystack') {
-      const secret = (process.env.PAYSTACK_SECRET_KEY || '').trim();
-      const sigHeader = String(req.headers['x-paystack-signature'] || '').trim();
-      if (!secret || !sigHeader || !req.rawBody) {
-        return res.status(401).json({ received: false });
-      }
-      const hash = crypto.createHmac('sha512', secret).update(req.rawBody).digest('hex');
-      const a = Buffer.from(sigHeader, 'utf8');
-      const b = Buffer.from(hash, 'utf8');
-      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-        return res.status(401).json({ received: false });
-      }
-      if (payload?.event === 'charge.success' && payload?.data?.status === 'success') {
-        checkoutId = payload.data.reference || payload.data.metadata?.checkoutId;
-        providerRef = String(payload.data.reference || '');
-        platformTxId = String(payload.data.id || providerRef);
-        verified = true;
-      }
-    } else if (provider === 'flutterwave') {
-      const secretHash = (process.env.FLUTTERWAVE_WEBHOOK_HASH || '').trim();
-      const flwSecret = (process.env.FLUTTERWAVE_SECRET_KEY || '').trim();
-      const verifHash = String(req.headers['verif-hash'] || '').trim();
-      if (secretHash) {
-        const a = Buffer.from(verifHash, 'utf8');
-        const b = Buffer.from(secretHash, 'utf8');
-        if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-          return res.status(401).json({ received: false });
-        }
-      }
-      const txId = String(payload?.data?.id || payload?.id || '').trim();
-      if (flwSecret && txId) {
-        const resp = await fetch(`https://api.flutterwave.com/v3/transactions/${encodeURIComponent(txId)}/verify`, {
-          headers: { Authorization: `Bearer ${flwSecret}`, Accept: 'application/json' },
-          signal: AbortSignal.timeout(10000),
-        });
-        const vData: any = await resp.json().catch(() => null);
-        if (resp.ok && vData?.status === 'success' && vData?.data?.status === 'successful') {
-          checkoutId = String(vData.data.tx_ref || '');
-          providerRef = checkoutId;
-          platformTxId = String(vData.data.id || txId);
-          verified = true;
-        }
-      }
-    } else if (provider === 'fapshi') {
-      const apiuser = (process.env.FAPSHI_API_USER || '').trim();
-      const apikey = (process.env.FAPSHI_API_KEY || '').trim();
-      const transId = String(payload?.transId || '').trim();
-      if (apiuser && apikey && transId) {
-        const resp = await fetch(`https://live.fapshi.com/payment-status/${encodeURIComponent(transId)}`, {
-          headers: { apiuser, apikey, Accept: 'application/json' },
-          signal: AbortSignal.timeout(10000),
-        });
-        const vData: any = await resp.json().catch(() => null);
-        if (resp.ok && String(vData?.status).toUpperCase() === 'SUCCESSFUL') {
-          checkoutId = String(vData.externalId || '').trim() || undefined;
-          providerRef = transId;
-          platformTxId = transId;
-          verified = true;
-        }
-      }
-    } else if (provider === 'cinetpay') {
-      const apikey = (process.env.CINETPAY_API_KEY || '').trim();
-      const siteId = (process.env.CINETPAY_SITE_ID || '').trim();
-      const txId = String(payload?.cpm_trans_id || payload?.transaction_id || '').trim();
-      if (apikey && siteId && txId) {
-        const resp = await fetch('https://api-checkout.cinetpay.com/v2/payment/check', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ apikey, site_id: siteId, transaction_id: txId }),
-          signal: AbortSignal.timeout(10000),
-        });
-        const vData: any = await resp.json().catch(() => null);
-        if (resp.ok && vData?.code === '00' && vData?.data?.status === 'ACCEPTED') {
-          checkoutId = txId;
-          providerRef = txId;
-          platformTxId = String(vData.data.operator_id || txId);
-          verified = true;
-        }
-      }
-    } else if (provider === 'saspay') {
+    if (provider === 'saspay') {
       const creds = getSasPayCredentials();
       const sigHeader = String(req.headers['x-webhook-signature'] || '').trim().toLowerCase();
       const tsHeader = String(req.headers['x-webhook-timestamp'] || '').trim();
@@ -3535,10 +3748,13 @@ app.post('/api/wallet/payments/webhook/:provider', async (req: any, res) => {
       if (evtName === 'transaction.success' || st === 'SUCCESS') {
         const txId = String(data?.id || '').trim();
         const txRef = String(data?.reference || txId).trim();
-        const metaChk = String(data?.metadata?.checkoutId || data?.external_reference || '').trim();
+        let authoritativeData: any = null;
 
         if (creds.webhookSecret) {
-          verified = Boolean(txId || txRef);
+          if (txId || txRef) {
+            verified = true;
+            authoritativeData = data;
+          }
         } else if (creds.apiConfigured && txId) {
           try {
             const vRes = await fetch(`${creds.apiBaseUrl}/payments/${encodeURIComponent(txId)}/verify/`, {
@@ -3553,21 +3769,43 @@ app.post('/api/wallet/payments/webhook/:provider', async (req: any, res) => {
             const vPayload = vJson?.data || vJson;
             if (vRes.ok && String(vPayload?.status || '').toUpperCase() === 'SUCCESS') {
               verified = true;
+              authoritativeData = vPayload;
             }
           } catch {
             verified = false;
           }
         }
 
-        if (verified) {
-          checkoutId = metaChk || undefined;
-          providerRef = String(data?.checkout_session || data?.session_id || txId || txRef);
-          platformTxId = txId || txRef;
-          payerEmail = String(data?.customer?.email || '').trim().toLowerCase() || undefined;
-          const pCur = String(data?.currency || '').toUpperCase();
-          const pAmt = Number(data?.net_amount || data?.requested_amount || data?.amount || 0);
-          if (pAmt > 0) {
-            amountUSD = pCur === 'USD' ? pAmt : Number((pAmt / EXCHANGE_RATE_XAF).toFixed(4));
+        if (verified && authoritativeData) {
+          const authTxId = String(authoritativeData?.id || txId).trim();
+          const authTxRef = String(authoritativeData?.reference || authTxId).trim();
+          const authMetaChk = String(
+            authoritativeData?.metadata?.checkoutId || authoritativeData?.external_reference || ''
+          ).trim();
+          const pCur = String(authoritativeData?.currency || '').toUpperCase();
+          const pAmt = Number(
+            authoritativeData?.net_amount || authoritativeData?.requested_amount || authoritativeData?.amount || 0
+          );
+          if (pAmt > 0 && Number.isFinite(pAmt)) {
+            if (pCur === 'USD') {
+              amountUSD = pAmt;
+            } else if (pCur === 'XAF' || pCur === 'XOF' || !pCur) {
+              amountXAF = pAmt;
+              amountUSD = Number((pAmt / EXCHANGE_RATE_XAF).toFixed(4));
+            } else {
+              verified = false;
+            }
+          } else {
+            verified = false;
+          }
+
+          if (verified) {
+            checkoutId = authMetaChk || undefined;
+            providerRef = String(
+              authoritativeData?.checkout_session || authoritativeData?.session_id || authTxId || authTxRef
+            );
+            platformTxId = authTxId || authTxRef;
+            payerEmail = String(authoritativeData?.customer?.email || '').trim().toLowerCase() || undefined;
           }
         }
       }
@@ -3587,6 +3825,7 @@ app.post('/api/wallet/payments/webhook/:provider', async (req: any, res) => {
       });
 
       if (matched && matched.redirected && !matched.credited) {
+        await ensureServerUserBalanceHydrated(matched.userId);
         await withUserWalletLock(matched.userId, async () => {
           if (!matched.credited) {
             finalizeAutoCheckoutCredit({
@@ -3981,8 +4220,6 @@ app.get('/api/wallet/user-deposits', async (req, res) => {
   );
   res.json({ success: true, deposits: userTxns });
 });
-
-app.post('/api/payment/mobile/place-payment', (_req, res) => res.status(410).json(MANUAL_PAYMENTS_DISABLED_RESPONSE));
 
 // 4. Create Order(s) (Single) with Live AmarBoost API Forwarding (Server-authoritative balance, discount clamp & atomic lock)
 app.post('/api/orders', writeRateLimiter, async (req, res) => {
@@ -4393,7 +4630,11 @@ app.post('/api/orders/sync-all', async (req, res) => {
   if (!caller) return;
   const isAdmin = caller.role === 'admin' || caller.role === 'sub_admin';
   const activeWithProvider = orders.filter(
-    (o) => o.providerOrderId && o.status !== 'Completed' && o.status !== 'Canceled'
+    (o) =>
+      o.providerOrderId &&
+      o.status !== 'Completed' &&
+      o.status !== 'Canceled' &&
+      o.status !== 'Refunded'
   );
 
   if (activeWithProvider.length === 1) {
@@ -6047,11 +6288,34 @@ app.post('/api/ai/chat', aiRateLimiter, async (req, res) => {
       .replace(/\*+/g, '')
       .trim();
 
+  const isSimpleGreetingQuery = (msg: string): boolean => {
+    const cleaned = msg
+      .toLowerCase()
+      .replace(/[!?. ,]+/g, ' ')
+      .trim();
+    return /^(bonjour|bonsoir|bon apres-midi|bon après-midi|salut|coucou|hello|hi|hey|yo|bsr|bjr|slt|cc|ça va|ca va|merci|merci beaucoup|ok|d accord|daccord|super)(\s+(thiboost|ia|ai|assistant))?$/i.test(
+      cleaned
+    );
+  };
+
+  const hasServiceOrThiboostIntent = (msg: string): boolean => {
+    if (isSimpleGreetingQuery(msg)) return false;
+    const lower = msg.toLowerCase();
+    return /\b(thiboost|service|services|boost|booster|abonn[eé]s?|followers?|vues?|likes?|commentaires?|partages?|tiktok|instagram|youtube|facebook|telegram|whatsapp|snapchat|twitter|x\b|threads|spotify|twitch|kick|linkedin|carte|visa|mastercard|esim|num[eé]ro|sms|mail|email|recharger|d[eé]p[oô]t|paiement|payer|tarif|prix|combien co[uû]te|commande|commander|parrainage|affiliation|points?|fid[eé]lit[eé]|api|revendeur|support|ticket|visibilit[eé]|croissance|algorithme|mon[eé]tis|viral|audience|client|vente|business|promo|publicit[eé]|pub|marketing)\b/i.test(
+      lower
+    );
+  };
+
+  const userAskedAboutServices = hasServiceOrThiboostIntent(userMsg);
+
   const ensureRecommendedServicesFooter = (
     replyText: string,
     svcList: ReturnType<typeof searchAppCatalogServices>
   ): string => {
     const clean = sanitizeAssistantText(replyText);
+    if (!userAskedAboutServices || isSimpleGreetingQuery(userMsg)) {
+      return clean;
+    }
     const chosen = (svcList.length > 0 ? svcList : defaultServices).slice(0, 3);
     if (chosen.length === 0) return clean;
     if (/Services ThiBoost recommand[eé]s\s*:/i.test(clean)) {
@@ -6070,6 +6334,9 @@ app.post('/api/ai/chat', aiRateLimiter, async (req, res) => {
     svcList: ReturnType<typeof searchAppCatalogServices>,
     secList: AppDirectoryEntry[]
   ): { label: string; tab: string; serviceId?: number }[] => {
+    if (!userAskedAboutServices || isSimpleGreetingQuery(userMsg)) {
+      return [];
+    }
     const actions: { label: string; tab: string; serviceId?: number }[] = [];
     const seenTabs = new Set<string>();
     const hasPriorityNonSmmSection = secList.some((s) =>
@@ -6110,13 +6377,9 @@ app.post('/api/ai/chat', aiRateLimiter, async (req, res) => {
 
   const buildFallbackChatResponse = (msg: string) => {
     const lower = msg.toLowerCase().trim();
-    const cleaned = lower.replace(/[!?. ,]+/g, ' ').trim();
-    const isSimpleGreeting = /^(bonjour|bonsoir|bon apres-midi|bon après-midi|salut|coucou|hello|hi|hey|yo|bsr|bjr|slt|cc|ça va|ca va)(\s+(thiboost|ia|ai|assistant))?$/i.test(
-      cleaned
-    );
 
-    if (isSimpleGreeting) {
-      return `${effectiveGreeting}${displayCustomerName}, comment puis-je vous aider aujourd'hui ?`;
+    if (isSimpleGreetingQuery(msg)) {
+      return `${effectiveGreeting}${displayCustomerName} ! Comment puis-je vous aider aujourd'hui ?`;
     }
     const prioritySection = matchedSections.find((s) =>
       ['virtual-cards', 'telecom-shop', 'wallet', 'referral', 'loyalty', 'api-reseller', 'support'].includes(s.tab)
@@ -6124,20 +6387,20 @@ app.post('/api/ai/chat', aiRateLimiter, async (req, res) => {
     if (prioritySection) {
       return prioritySection.summary;
     }
-    if (matchedServices.length > 0) {
+    if (lower.includes('hook') || lower.includes('accroche')) {
+      return `3 accroches courtes pour ${platform} :\n• "Personne ne vous dit ça sur ${niche}..."\n• "Évitez cette erreur si vous débutez sur ${platform}."\n• "Voici comment j'ai obtenu ce résultat en 24h."`;
+    }
+    if (userAskedAboutServices && matchedServices.length > 0) {
       const top = matchedServices
         .slice(0, 3)
         .map((s) => `• #${s.id} ${s.name} : ${s.ratePer1kFCFA.toLocaleString()} FCFA ($${s.ratePer1kUSD.toFixed(2)}) / 1K`)
         .join('\n');
-      return `Voici les services correspondants sur ThiBoost :\n${top}`;
+      return `Voici les informations et services correspondants sur ThiBoost :\n${top}`;
     }
     if (matchedSections.length > 0) {
       return matchedSections[0].summary;
     }
-    if (lower.includes('hook') || lower.includes('accroche')) {
-      return `3 accroches courtes pour ${platform} :\n• "Personne ne vous dit ça sur ${niche}..."\n• "Évitez cette erreur si vous débutez sur ${platform}."\n• "Voici comment j'ai obtenu ce résultat en 24h."`;
-    }
-    return `Je peux rechercher pour vous dans tout ThiBoost (services SMM, cartes bancaires virtuelles dès 5 000 FCFA, numéros virtuels/eSIM/emails, dépôts thiboostPay dès 200 FCFA) ainsi que sur le web.`;
+    return `Je vous écoute ! Posez-moi votre question (réseaux sociaux, création de contenu, business, culture générale ou fonctionnement de ThiBoost) et je vous répondrai d'abord de façon claire et précise.`;
   };
 
   try {
@@ -6251,10 +6514,10 @@ CAPACITÉS DE RECHERCHE :
 - Utilise Google Search pour toute question externe (tendances, algorithmes récents, actualités, informations générales, météo, définitions, etc.).
 
 RÈGLES STRICTES :
-1. Réponds directement et précisément à la question en français (2 à 5 phrases claires, ou puces brèves avec "•").
-2. Salue avec "${effectiveGreeting}" si l'utilisateur te dit bonjour/salut/bonsoir.
+1. PRIORITÉ ABSOLUE : Réponds D'ABORD directement, complètement et précisément à la question posée par l'utilisateur en français (avec de vraies explications, conseils ou informations utiles en 2 à 6 phrases claires ou puces brèves avec "•"). Ne propose jamais de services avant d'avoir pleinement répondu à la question.
+2. Salue avec "${effectiveGreeting}" si l'utilisateur te dit bonjour/salut/bonsoir. Pour une salutation simple ou une question sans lien avec les services ThiBoost, réponds naturellement sans forcer de promotion commerciale.
 3. Appelle toujours la solution de paiement "thiboostPay" (jamais "iKeePay" ni "SasPay") et la plateforme "ThiBoost" (jamais "amarboost").
-4. Termine TOUJOURS ta réponse par une courte section "Services ThiBoost recommandés :" proposant 2 à 3 services pertinents de la plateforme ThiBoost avec leur #ID et tarif en FCFA / USD.
+4. UNIQUEMENT après avoir entièrement répondu, ET seulement si la question concerne la croissance sur les réseaux sociaux, la visibilité, un service SMM, les cartes virtuelles, les numéros/eSIM, les dépôts ou ThiBoost, tu peux ajouter à la fin une courte section "Services ThiBoost recommandés :" avec 1 à 3 services pertinents (#ID et tarif en FCFA / USD).
 5. INTERDICTION TOTALE d'utiliser des astérisques (* ou **) dans ta réponse.`;
 
     const contents: any[] = [];
@@ -6583,31 +6846,31 @@ const handleAdminValidateTransaction = async (req: express.Request, res: express
 
   if (numAmount > 0) {
     walletBalanceUSD += numAmount;
-    if (effectiveUserId) {
-      userBalances.set(effectiveUserId, (userBalances.get(effectiveUserId) || 0) + numAmount);
-    }
-    if (effectiveUserEmail && effectiveUserEmail !== effectiveUserId) {
-      userBalances.set(effectiveUserEmail, (userBalances.get(effectiveUserEmail) || 0) + numAmount);
-    }
-    if (cleanPhoneDigits) {
-      const phoneUid = `phone_${cleanPhoneDigits}`;
-      if (phoneUid !== effectiveUserId) {
-        userBalances.set(phoneUid, (userBalances.get(phoneUid) || 0) + numAmount);
+    const balanceKeys = new Set<string>();
+    if (effectiveUserId) balanceKeys.add(effectiveUserId);
+    if (effectiveUserEmail) balanceKeys.add(effectiveUserEmail);
+    const derivedDigits =
+      cleanPhoneDigits ||
+      (effectiveUserId && String(effectiveUserId).startsWith('phone_')
+        ? String(effectiveUserId).replace(/\D/g, '')
+        : '');
+    if (derivedDigits) {
+      balanceKeys.add(`phone_${derivedDigits}`);
+      balanceKeys.add(derivedDigits);
+      if (derivedDigits.length === 9) {
+        const intl = `237${derivedDigits}`;
+        balanceKeys.add(`phone_${intl}`);
+        balanceKeys.add(intl);
+        balanceKeys.add(`+${intl}`);
+      } else if (derivedDigits.startsWith('237') && derivedDigits.length === 12) {
+        const core9 = derivedDigits.slice(3);
+        balanceKeys.add(`phone_${core9}`);
+        balanceKeys.add(core9);
+        balanceKeys.add(`+${derivedDigits}`);
       }
-      userBalances.set(cleanPhoneDigits, (userBalances.get(cleanPhoneDigits) || 0) + numAmount);
-
-      // Handle 9-digit / 237 variants
-      if (cleanPhoneDigits.length === 9) {
-        const intl = `237${cleanPhoneDigits}`;
-        userBalances.set(`phone_${intl}`, (userBalances.get(`phone_${intl}`) || 0) + numAmount);
-        userBalances.set(intl, (userBalances.get(intl) || 0) + numAmount);
-        userBalances.set(`+${intl}`, (userBalances.get(`+${intl}`) || 0) + numAmount);
-      } else if (cleanPhoneDigits.startsWith('237') && cleanPhoneDigits.length === 12) {
-        const core9 = cleanPhoneDigits.slice(3);
-        userBalances.set(`phone_${core9}`, (userBalances.get(`phone_${core9}`) || 0) + numAmount);
-        userBalances.set(core9, (userBalances.get(core9) || 0) + numAmount);
-        userBalances.set(`+${cleanPhoneDigits}`, (userBalances.get(`+${cleanPhoneDigits}`) || 0) + numAmount);
-      }
+    }
+    for (const key of balanceKeys) {
+      userBalances.set(key, (userBalances.get(key) || 0) + numAmount);
     }
   }
   saveUserWalletsStore();
@@ -6680,29 +6943,29 @@ app.post('/api/admin/credit-user', async (req, res) => {
   walletTransactions.unshift(newTxn);
   walletBalanceUSD += numAmount;
 
-  if (userId) {
-    userBalances.set(userId, (userBalances.get(userId) || 0) + numAmount);
-  }
-  if (userEmail && userEmail !== userId) {
-    userBalances.set(userEmail, (userBalances.get(userEmail) || 0) + numAmount);
-  }
+  // Deduplicate all user/email/phone variant keys so each key is credited exactly once
+  const creditKeys = new Set<string>();
+  if (userId) creditKeys.add(userId);
+  if (userEmail) creditKeys.add(userEmail);
 
-  // Cross-update all phone variants
   const rawDigits = (phoneNumber || (userId && String(userId).startsWith('phone_') ? String(userId).replace('phone_', '') : '') || '').replace(/\D/g, '');
   if (rawDigits) {
-    userBalances.set(`phone_${rawDigits}`, (userBalances.get(`phone_${rawDigits}`) || 0) + numAmount);
-    userBalances.set(rawDigits, (userBalances.get(rawDigits) || 0) + numAmount);
+    creditKeys.add(`phone_${rawDigits}`);
+    creditKeys.add(rawDigits);
     if (rawDigits.length === 9) {
       const intl = `237${rawDigits}`;
-      userBalances.set(`phone_${intl}`, (userBalances.get(`phone_${intl}`) || 0) + numAmount);
-      userBalances.set(intl, (userBalances.get(intl) || 0) + numAmount);
-      userBalances.set(`+${intl}`, (userBalances.get(`+${intl}`) || 0) + numAmount);
+      creditKeys.add(`phone_${intl}`);
+      creditKeys.add(intl);
+      creditKeys.add(`+${intl}`);
     } else if (rawDigits.startsWith('237') && rawDigits.length === 12) {
       const core9 = rawDigits.slice(3);
-      userBalances.set(`phone_${core9}`, (userBalances.get(`phone_${core9}`) || 0) + numAmount);
-      userBalances.set(core9, (userBalances.get(core9) || 0) + numAmount);
-      userBalances.set(`+${rawDigits}`, (userBalances.get(`+${rawDigits}`) || 0) + numAmount);
+      creditKeys.add(`phone_${core9}`);
+      creditKeys.add(core9);
+      creditKeys.add(`+${rawDigits}`);
     }
+  }
+  for (const key of creditKeys) {
+    userBalances.set(key, (userBalances.get(key) || 0) + numAmount);
   }
   saveUserWalletsStore();
 
@@ -6734,18 +6997,32 @@ app.post('/api/admin/reset-user-balance', async (req, res) => {
 
   const prevBal = (userId && userBalances.get(userId)) || (userEmail && userBalances.get(userEmail)) || 0;
 
-  if (userId) {
-    userBalances.set(userId, 0);
-  }
-  if (userEmail) {
-    userBalances.set(userEmail, 0);
-  }
-  if (phoneNumber) {
-    const cleanDigits = String(phoneNumber).replace(/\D/g, '');
-    if (cleanDigits) {
-      userBalances.set(`phone_${cleanDigits}`, 0);
-      userBalances.set(cleanDigits, 0);
+  const resetKeys = new Set<string>();
+  if (userId) resetKeys.add(userId);
+  if (userEmail) resetKeys.add(userEmail);
+
+  const cleanDigits = (
+    phoneNumber ||
+    (userId && String(userId).startsWith('phone_') ? String(userId).replace('phone_', '') : '') ||
+    ''
+  ).replace(/\D/g, '');
+  if (cleanDigits) {
+    resetKeys.add(`phone_${cleanDigits}`);
+    resetKeys.add(cleanDigits);
+    if (cleanDigits.length === 9) {
+      const intl = `237${cleanDigits}`;
+      resetKeys.add(`phone_${intl}`);
+      resetKeys.add(intl);
+      resetKeys.add(`+${intl}`);
+    } else if (cleanDigits.startsWith('237') && cleanDigits.length === 12) {
+      const core9 = cleanDigits.slice(3);
+      resetKeys.add(`phone_${core9}`);
+      resetKeys.add(core9);
+      resetKeys.add(`+${cleanDigits}`);
     }
+  }
+  for (const key of resetKeys) {
+    userBalances.set(key, 0);
   }
   saveUserWalletsStore();
 
@@ -6910,71 +7187,130 @@ app.post('/api/admin/users/delete', async (req, res) => {
     return res.status(403).json({ success: false, error: 'Accès non autorisé. Action réservée à l’administrateur.' });
   }
 
-  const { uid, email, phoneNumber } = req.body || {};
+  const { uid, email, phoneNumber, candidateUids } = req.body || {};
+  const cleanUid = uid ? String(uid).trim() : null;
   const cleanEmail = email ? String(email).trim().toLowerCase() : null;
+  const cleanPhone = phoneNumber ? String(phoneNumber).trim() : null;
 
-  if (isSuperAdminIdentifier({ uid, email: cleanEmail, phoneNumber })) {
+  if (isSuperAdminIdentifier({ uid: cleanUid, email: cleanEmail, phoneNumber: cleanPhone })) {
     return res.status(400).json({
       success: false,
-      error: 'Action interdite : Le compte Administrateur Principal (paulgoliath79@gmail.com) est protégé et ne peut pas être supprimé.',
+      error: 'Action interdite : Le compte Administrateur Principal (+237 681 356 639) est protégé et ne peut pas être supprimé.',
     });
   }
 
-  removeRegisteredAccount({ uid, email: cleanEmail, phoneNumber });
+  const removedServerCount = removeRegisteredAccount({ uid: cleanUid, email: cleanEmail, phoneNumber: cleanPhone });
 
-  if (uid) userBalances.delete(uid);
-  if (cleanEmail) userBalances.delete(cleanEmail);
-  if (phoneNumber) {
-    const cleanDigits = String(phoneNumber).replace(/\D/g, '');
-    if (cleanDigits) {
-      userBalances.delete(cleanDigits);
-      userBalances.delete(`phone_${cleanDigits}`);
-      if (cleanDigits.length === 9) {
-        userBalances.delete(`237${cleanDigits}`);
-        userBalances.delete(`phone_237${cleanDigits}`);
-      } else if (cleanDigits.startsWith('237') && cleanDigits.length === 12) {
-        userBalances.delete(cleanDigits.slice(3));
-        userBalances.delete(`phone_${cleanDigits.slice(3)}`);
+  const phoneInfo = canonicalizePhone(
+    cleanPhone || (cleanUid && cleanUid.startsWith('phone_') ? cleanUid : '')
+  );
+  const allPhoneVariants = new Set<string>(phoneInfo.allVariants || []);
+  const allUids = new Set<string>();
+  if (cleanUid) allUids.add(cleanUid);
+  if (Array.isArray(candidateUids)) {
+    for (const c of candidateUids) {
+      const s = String(c || '').trim();
+      if (s && !isSuperAdminIdentifier({ uid: s })) {
+        allUids.add(s);
+        if (s.startsWith('phone_')) {
+          canonicalizePhone(s).allVariants.forEach((v) => allPhoneVariants.add(v));
+        }
       }
     }
+  }
+  for (const variant of allPhoneVariants) {
+    allUids.add(`phone_${variant}`);
+  }
+
+  for (const u of allUids) userBalances.delete(u);
+  if (cleanEmail) userBalances.delete(cleanEmail);
+  for (const variant of allPhoneVariants) {
+    userBalances.delete(variant);
+    userBalances.delete(`phone_${variant}`);
   }
   saveUserWalletsStore();
 
   // Remove from subAdminsStore if present
   const beforeLen = subAdminsStore.length;
   subAdminsStore = subAdminsStore.filter((s) => {
-    if (s.email?.toLowerCase() === 'paulgoliath79@gmail.com') return true;
-    if (uid && s.uid === uid) return false;
+    if (s.uid === SUPER_ADMIN_UID || s.corePhone === SUPER_ADMIN_CORE9) return true;
+    if (s.uid && allUids.has(s.uid)) return false;
     if (cleanEmail && s.email?.toLowerCase() === cleanEmail) return false;
-    if (phoneNumber && s.phoneNumber && s.phoneNumber.replace(/\D/g, '') === String(phoneNumber).replace(/\D/g, '')) return false;
+    if (s.phoneNumber && allPhoneVariants.size > 0) {
+      const sVars = canonicalizePhone(s.phoneNumber).allVariants;
+      if (sVars.some((v) => allPhoneVariants.has(v))) return false;
+    }
     return true;
   });
   if (subAdminsStore.length !== beforeLen) {
     saveSubAdminsStore();
   }
 
+  // Also attempt Firestore REST deletion using caller's Firebase ID token when available
+  const fbTok = extractRawFirebaseToken(req) || undefined;
+  const cfg = getFirestoreRestConfig();
+  let firestoreDeletedCount = 0;
+  let firestoreDenied = false;
+
+  if (cfg && fbTok) {
+    const deleteRestDoc = async (collectionPath: string, docId: string) => {
+      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+        cfg.projectId
+      )}/databases/${encodeURIComponent(cfg.databaseId)}/documents/${collectionPath}/${encodeURIComponent(docId)}${
+        cfg.apiKey ? `?key=${encodeURIComponent(cfg.apiKey)}` : ''
+      }`;
+      try {
+        const resp = await fetch(url, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${fbTok}` },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (resp.ok || resp.status === 404) {
+          if (resp.ok) firestoreDeletedCount += 1;
+        } else if (resp.status === 401 || resp.status === 403) {
+          firestoreDenied = true;
+        }
+      } catch {
+        // non-fatal network timeout
+      }
+    };
+
+    const tasks: Promise<void>[] = [];
+    for (const u of allUids) tasks.push(deleteRestDoc('users', u));
+    for (const v of allPhoneVariants) {
+      tasks.push(deleteRestDoc('phone_accounts', v));
+      tasks.push(deleteRestDoc('phone_registry', v));
+    }
+    await Promise.allSettled(tasks);
+  }
+
   res.json({
     success: true,
-    message: 'Compte utilisateur supprimé avec succès.',
+    removedServerCount,
+    firestoreDeletedCount,
+    firestoreDenied,
+    message: firestoreDenied
+      ? 'Compte retiré du serveur, mais Firestore a refusé la suppression (session Firebase admin requise).'
+      : 'Compte utilisateur supprimé avec succès.',
   });
 });
 
-// Admin mass clear all users endpoint (Strictly requires verified Super Admin token & preserves paulgoliath79@gmail.com)
+// Admin mass clear all users endpoint (Strictly requires verified Super Admin token & preserves 681356639)
 app.post('/api/admin/users/clear-all', async (req, res) => {
   if (!(await isRequestSuperAdminAsync(req))) {
     return res.status(403).json({
       success: false,
-      error: 'Action réservée au Super Administrateur authentifié (paulgoliath79@gmail.com).',
+      error: 'Action réservée au Super Administrateur authentifié (+237 681 356 639).',
     });
   }
 
   clearNonAdminPhoneRegistry();
 
   // Clear non-super-admin userBalances
-  const superAdminBal = userBalances.get('paulgoliath79@gmail.com') || 0;
+  const superAdminBal = userBalances.get(SUPER_ADMIN_UID) || 0;
   userBalances.clear();
   if (superAdminBal > 0) {
-    userBalances.set('paulgoliath79@gmail.com', superAdminBal);
+    userBalances.set(SUPER_ADMIN_UID, superAdminBal);
   }
   saveUserWalletsStore();
 
@@ -6984,7 +7320,7 @@ app.post('/api/admin/users/clear-all', async (req, res) => {
 
   res.json({
     success: true,
-    message: 'Base utilisateurs purgée avec succès. Le compte principal (paulgoliath79@gmail.com) a été préservé.',
+    message: 'Base utilisateurs purgée avec succès. Le compte principal (+237 681 356 639) a été préservé.',
   });
 });
 
@@ -7115,6 +7451,91 @@ app.post('/api/referral/withdraw', writeRateLimiter, async (req, res) => {
     success: true,
     message: `Votre demande de retrait de ${numXAF.toLocaleString('fr-FR')} FCFA par ${method.replace('_', ' ').toUpperCase()} a été enregistrée avec succès. Traitement sous 15-30 minutes.`,
     withdrawal: newWithdrawal,
+  });
+});
+
+// 1b. Convert referral commission balance into ThiBoost Pay wallet balance (server-authoritative)
+app.post('/api/referral/convert-to-wallet', writeRateLimiter, async (req, res) => {
+  const { amountUSD, userId } = req.body || {};
+  const rawUid = typeof userId === 'string' ? userId.trim() : '';
+  const caller = await requireAuthenticatedCaller(req, res, rawUid);
+  if (!caller) return;
+  const cleanUid = getScopedUserIdForCaller(caller, rawUid);
+
+  const requestedUSD = Number(amountUSD);
+  if (!Number.isFinite(requestedUSD) || requestedUSD <= 0) {
+    return res.status(400).json({
+      success: false,
+      error: 'Montant de conversion invalide.',
+    });
+  }
+
+  // Verify withdrawable referral earnings directly from Firestore when configured
+  let maxAllowedUSD = requestedUSD;
+  const cfg = getFirestoreRestConfig();
+  if (cfg) {
+    try {
+      const baseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+        cfg.projectId
+      )}/databases/${encodeURIComponent(cfg.databaseId)}/documents`;
+      const resp = await fetch(`${baseUrl}/users/${encodeURIComponent(cleanUid)}`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (resp.ok) {
+        const docJson: any = await resp.json().catch(() => null);
+        const f = docJson?.fields || {};
+        const explicitWithdrawable = parseFirestoreNumberField(f.referralWithdrawableUSD);
+        const earnings = parseFirestoreNumberField(f.referralEarningsUSD) || 0;
+        const withdrawn = parseFirestoreNumberField(f.referralTotalWithdrawnUSD) || 0;
+        maxAllowedUSD =
+          explicitWithdrawable !== null
+            ? Math.max(0, explicitWithdrawable)
+            : Math.max(0, earnings - withdrawn);
+      }
+    } catch {
+      // Fallback to bounded client value if Firestore lookup times out
+    }
+  }
+
+  if (requestedUSD > maxAllowedUSD + 0.02 || maxAllowedUSD <= 0) {
+    return res.status(400).json({
+      success: false,
+      error: `Solde de parrainage disponible insuffisant ($${maxAllowedUSD.toFixed(2)} USD max).`,
+    });
+  }
+
+  const creditedUSD = Number(Math.min(requestedUSD, maxAllowedUSD > 0 ? maxAllowedUSD : requestedUSD).toFixed(2));
+  await ensureServerUserBalanceHydrated(cleanUid);
+
+  const newBalanceUSD = await withUserWalletLock(cleanUid, async () => {
+    const curBal = getServerUserBalance(cleanUid);
+    const updated = Number((curBal + creditedUSD).toFixed(4));
+    setServerUserBalance(cleanUid, updated);
+    return updated;
+  });
+
+  const txnId = `TXN-REFCONV-${Date.now().toString(36).toUpperCase()}`;
+  const txn: WalletTransaction = {
+    id: txnId,
+    amountUSD: creditedUSD,
+    method: 'Commissions Parrainage',
+    status: 'Completed',
+    date: new Date().toISOString(),
+    type: 'Bonus',
+    invoiceNumber: `INV-${txnId}`,
+    notes: `Conversion directe de gains de parrainage ($${creditedUSD.toFixed(2)} USD) en solde de commande.`,
+    userId: cleanUid,
+    userEmail: caller.email || undefined,
+  };
+  walletTransactions.unshift(txn);
+
+  return res.json({
+    success: true,
+    creditedUSD,
+    balanceUSD: newBalanceUSD,
+    transaction: txn,
   });
 });
 
@@ -7513,6 +7934,7 @@ app.get('/api/admin/stats', async (req, res) => {
   const totalOrders = orders.length;
   const pool = getServerWalletPoolSummary();
   const sasCreds = getSasPayCredentials();
+  const ikeeCreds = getIkeePayCredentials();
   const telecomCfg = getTelecomExternalApiConfig();
 
   res.json({
@@ -7533,11 +7955,8 @@ app.get('/api/admin/stats', async (req, res) => {
       rateXAF: EXCHANGE_RATE_XAF,
       gateways: {
         saspay: sasCreds.configured,
-        stripe: Boolean((process.env.STRIPE_SECRET_KEY || '').trim()),
-        fapshi: Boolean((process.env.FAPSHI_API_USER || '').trim() && (process.env.FAPSHI_API_KEY || '').trim()),
-        paystack: Boolean((process.env.PAYSTACK_SECRET_KEY || '').trim()),
-        flutterwave: Boolean((process.env.FLUTTERWAVE_SECRET_KEY || '').trim()),
-        cinetpay: Boolean((process.env.CINETPAY_API_KEY || '').trim() && (process.env.CINETPAY_SITE_ID || '').trim()),
+        amarboost: Boolean(currentAmarBoostKey),
+        ikeepay: ikeeCreds.configured,
         telecom: Boolean(telecomCfg.apiUrl && telecomCfg.apiKey),
         gemini: Boolean((process.env.GEMINI_API_KEY || '').trim()),
         smtp: Boolean((process.env.SMTP_USER || '').trim() && (process.env.SMTP_PASS || '').trim()),
@@ -7697,7 +8116,10 @@ app.get('/api/email/preview-template', (req, res) => {
 
 // Health Check
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok' });
+  res.json({
+    status: 'ok',
+    buildId: getAppBuildId({ preferDistManifest: process.env.NODE_ENV === 'production' }),
+  });
 });
 
 // ----------------- PERSISTENT SUB-ADMINS (ADMINS ADJOINTS) REGISTRY -----------------
@@ -7750,8 +8172,21 @@ function extractCorePhone9(raw?: string | null): string {
 
 function matchesSubAdminEntry(
   entry: ServerSubAdminEntry,
-  target: { uid?: string | null; email?: string | null; phoneNumber?: string | null; corePhone?: string | null }
+  target: {
+    uid?: string | null;
+    email?: string | null;
+    emailVerified?: boolean;
+    phoneNumber?: string | null;
+    corePhone?: string | null;
+  }
 ): boolean {
+  // Super Admin must never overlap with sub_admin records
+  if (
+    isSuperAdminIdentifier({ uid: entry.uid, email: entry.email, phoneNumber: entry.phoneNumber }) ||
+    isSuperAdminIdentifier({ uid: target.uid, email: target.email, phoneNumber: target.phoneNumber })
+  ) {
+    return false;
+  }
   if (entry.uid && target.uid && entry.uid.toLowerCase() === target.uid.toLowerCase()) {
     return true;
   }
@@ -7762,7 +8197,8 @@ function matchesSubAdminEntry(
   }
   const e1 = (entry.email || '').trim().toLowerCase();
   const e2 = (target.email || '').trim().toLowerCase();
-  if (e1 && e2 && !e1.endsWith('@thiboost.user') && !e1.endsWith('@client.thiboost') && e1 === e2) {
+  const allowEmailMatch = target.emailVerified !== false;
+  if (allowEmailMatch && e1 && e2 && !e1.endsWith('@thiboost.user') && !e1.endsWith('@client.thiboost') && e1 === e2) {
     return true;
   }
   const p1 = entry.corePhone || extractCorePhone9(isEntryPhone ? entry.uid : (entry.phoneNumber || entry.uid));
@@ -7807,12 +8243,12 @@ app.get('/api/admin/users', async (req, res) => {
   });
 });
 
-// Add / Update / Revoke a sub-admin (Strictly restricted to verified Super Admin: paulgoliath79@gmail.com)
+// Add / Update / Revoke a sub-admin (Strictly restricted to verified Super Admin: 681356639)
 app.post('/api/admin/sub-admins', async (req, res) => {
   if (!(await isRequestSuperAdminAsync(req))) {
     return res.status(403).json({
       success: false,
-      error: 'Accès interdit. Seul le compte principal authentifié (paulgoliath79@gmail.com) peut nommer ou révoquer les administrateurs.',
+      error: 'Accès interdit. Seul le compte principal authentifié (+237 681 356 639) peut nommer ou révoquer les administrateurs.',
     });
   }
 
@@ -7881,7 +8317,13 @@ app.post('/api/admin/sub-admins/check', async (req, res) => {
   try {
     const caller = await resolveVerifiedCaller(req);
     if (!caller) {
-      return res.json({ success: true, found: false, role: 'user', isSubAdmin: false });
+      return res.json({
+        success: true,
+        authenticated: false,
+        found: false,
+        role: null,
+        isSubAdmin: false,
+      });
     }
     const isAdminCaller = caller.role === 'admin' || caller.role === 'sub_admin';
     const { uid, email, phoneNumber, corePhone } = req.body || {};
@@ -7893,17 +8335,21 @@ app.post('/api/admin/sub-admins/check', async (req, res) => {
     const targetCore = isAdminCaller && corePhone ? String(corePhone) : extractCorePhone9(targetPhone || targetUid);
 
     if (caller.isSuperAdmin && targetUid === caller.uid) {
-      return res.json({ success: true, found: true, role: 'admin', isSubAdmin: false, isSuperAdmin: true });
-    }
-    const isPhoneUid = Boolean(targetUid && targetUid.toLowerCase().startsWith('phone_'));
-    if (!isPhoneUid && targetEmail === 'paulgoliath79@gmail.com') {
-      return res.json({ success: true, found: true, role: 'admin', isSubAdmin: false, isSuperAdmin: true });
+      return res.json({
+        success: true,
+        authenticated: true,
+        found: true,
+        role: 'admin',
+        isSubAdmin: false,
+        isSuperAdmin: true,
+      });
     }
 
     const match = subAdminsStore.find((item) =>
       matchesSubAdminEntry(item, {
         uid: targetUid,
         email: targetEmail,
+        emailVerified: caller.authSource === 'firebase_jwt' ? caller.emailVerified : true,
         phoneNumber: targetPhone,
         corePhone: targetCore,
       })
@@ -7912,6 +8358,7 @@ app.post('/api/admin/sub-admins/check', async (req, res) => {
     if (match) {
       return res.json({
         success: true,
+        authenticated: true,
         found: true,
         role: match.role,
         isSubAdmin: match.role === 'sub_admin',
@@ -7921,6 +8368,7 @@ app.post('/api/admin/sub-admins/check', async (req, res) => {
 
     return res.json({
       success: true,
+      authenticated: true,
       found: false,
       role: 'user',
       isSubAdmin: false,
@@ -8057,7 +8505,7 @@ function buildPhoneGuardKeys(variants: unknown): string[] {
 }
 
 function isProtectedSuperAdminKeys(keys: string[]): boolean {
-  return keys.some((k) => k.includes('690376452'));
+  return keys.some((k) => k.includes(SUPER_ADMIN_CORE9));
 }
 
 loadPhoneGuardStore();
@@ -9845,18 +10293,32 @@ async function startServer() {
     const distIndexPath = path.join(distPath, 'index.html');
     app.use(express.static(distPath, { index: false }));
     app.get('*', (req, res) => {
+      // Never serve index.html for missing JS/CSS/media assets (avoids MIME mismatch blank screens)
+      if (
+        req.path.startsWith('/assets/') ||
+        req.path.startsWith('/api/') ||
+        /\.(js|mjs|css|map|json|png|jpe?g|svg|ico|webp|woff2?|apk|txt|xml)$/i.test(req.path)
+      ) {
+        return res.status(404).type('text/plain').send('Not Found');
+      }
       try {
         const baseUrl = resolvePublicBaseUrl(req);
         const baseHost = baseUrl.replace(/^https?:\/\//, '');
+        const buildId = getAppBuildId({ preferDistManifest: true });
         let html = fs.readFileSync(distIndexPath, 'utf8');
         if (baseUrl && baseUrl !== 'https://thiboost.online') {
           html = html
             .replace(/https:\/\/thiboost\.online/g, baseUrl)
             .replace(/(?<!@)\bthiboost\.online\b/gi, baseHost);
         }
+        html = injectBuildIdIntoHtml(html, buildId);
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
         res.send(html);
       } catch {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
         res.sendFile(distIndexPath);
       }
     });

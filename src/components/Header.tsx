@@ -1,14 +1,17 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Globe,
   LogOut,
   Calendar,
   Sun,
   Moon,
+  UserRound,
+  Key,
 } from 'lucide-react';
 import { Currency, ProviderAPIStatus, UserAccount } from '../types';
 import { CURRENCIES } from '../data/servicesData';
 import { formatCurrency } from '../lib/formatters';
+import { isSuperAdminAccount } from '../lib/subAdminUtils';
 import { BrandLogo } from './BrandLogo';
 import { UserProfileModal } from './UserProfileModal';
 import { MaleAIIcon } from './MaleAIIcon';
@@ -28,7 +31,6 @@ import {
   IconPointsCoin,
   IconDepositPlus,
   IconCompassGuide,
-  IconAccountUser,
   IconSignInDoor,
   IconSimMailVault,
   IconBankCard,
@@ -86,10 +88,35 @@ export const Header: React.FC<HeaderProps> = ({
 }) => {
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
+  const [profileOpenPasswordFirst, setProfileOpenPasswordFirst] = useState(false);
+  const userMenuContainerRef = useRef<HTMLDivElement>(null);
 
-  const isSuperAdmin = Boolean(
-    currentUser && currentUser.email?.toLowerCase() === 'paulgoliath79@gmail.com'
-  );
+  useEffect(() => {
+    if (!showUserMenu) return;
+    const handleOutside = (event: MouseEvent | TouchEvent) => {
+      if (
+        userMenuContainerRef.current &&
+        !userMenuContainerRef.current.contains(event.target as Node)
+      ) {
+        setShowUserMenu(false);
+      }
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setShowUserMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [showUserMenu]);
+
+  const isSuperAdmin = isSuperAdminAccount(currentUser);
   const isSubAdmin = Boolean(currentUser && !isSuperAdmin && currentUser.role === 'sub_admin');
   const isAdmin = isSuperAdmin || isSubAdmin;
   const isDedicatedDashboardAdmin = isSuperAdmin;
@@ -433,17 +460,20 @@ export const Header: React.FC<HeaderProps> = ({
           )}
 
           {currentUser ? (
-            <div className="relative">
+            <div ref={userMenuContainerRef} className="relative">
               <button
                 id="header-user-menu-btn"
-                onClick={() => setShowUserMenu(!showUserMenu)}
-                className="flex items-center gap-2 bg-slate-50 dark:bg-slate-800/90 hover:bg-slate-100 dark:hover:bg-slate-800 p-1 sm:px-2.5 sm:py-1 rounded-xl border border-slate-200 dark:border-slate-700 cursor-pointer transition min-h-[36px] sm:min-h-[40px]"
+                type="button"
+                aria-expanded={showUserMenu}
+                aria-haspopup="menu"
+                onClick={() => setShowUserMenu((prev) => !prev)}
+                className="flex items-center gap-2 bg-slate-50 dark:bg-slate-800/90 hover:bg-slate-100 dark:hover:bg-slate-800 p-1 sm:px-2.5 sm:py-1 rounded-xl border border-slate-200 dark:border-slate-700 cursor-pointer transition min-h-[38px] sm:min-h-[40px]"
               >
-                <div className={`w-7 h-7 rounded-lg flex items-center justify-center text-white text-xs font-bold shrink-0 ${isAdmin ? 'bg-purple-600' : 'bg-indigo-600'}`}>
-                  {currentUser.displayName ? currentUser.displayName.charAt(0).toUpperCase() : 'U'}
+                <div className={`w-7 h-7 rounded-lg flex items-center justify-center text-white shrink-0 ${isAdmin ? 'bg-purple-600' : 'bg-indigo-600'}`}>
+                  <UserRound className="w-4 h-4 stroke-[2.2]" />
                 </div>
                 <div className="hidden md:block text-left">
-                  <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate max-w-[110px]">
+                  <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate max-w-[120px]">
                     {currentUser.displayName || 'Mon Compte'}
                   </div>
                   <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400 tabular-nums-data">
@@ -492,6 +522,7 @@ export const Header: React.FC<HeaderProps> = ({
                       <>
                         <button
                           id="menu-btn-admin"
+                          type="button"
                           onClick={() => {
                             onTabChange('admin');
                             setShowUserMenu(false);
@@ -506,6 +537,35 @@ export const Header: React.FC<HeaderProps> = ({
                             ACTIF
                           </span>
                         </button>
+                        <button
+                          id="menu-btn-admin-profile"
+                          type="button"
+                          onClick={() => {
+                            setShowUserMenu(false);
+                            setProfileOpenPasswordFirst(false);
+                            setShowProfileModal(true);
+                          }}
+                          className="w-full flex items-center justify-between px-3 py-2 text-xs font-bold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition text-left cursor-pointer"
+                        >
+                          <div className="flex items-center gap-2.5">
+                            <UserRound className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                            <span>Mon Profil & Sécurité</span>
+                          </div>
+                          <span className="text-[10px] text-slate-400 font-medium">Voir</span>
+                        </button>
+                        <button
+                          id="menu-btn-admin-password"
+                          type="button"
+                          onClick={() => {
+                            setShowUserMenu(false);
+                            setProfileOpenPasswordFirst(true);
+                            setShowProfileModal(true);
+                          }}
+                          className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition text-left cursor-pointer"
+                        >
+                          <Key className="w-4 h-4 text-amber-500" />
+                          <span>Changer mon mot de passe</span>
+                        </button>
                       </>
                     ) : (
                       /* Regular Client user menu */
@@ -513,17 +573,32 @@ export const Header: React.FC<HeaderProps> = ({
                         {/* Profile modal button */}
                         <button
                           id="menu-btn-profile"
+                          type="button"
                           onClick={() => {
                             setShowUserMenu(false);
+                            setProfileOpenPasswordFirst(false);
                             setShowProfileModal(true);
                           }}
                           className="w-full flex items-center justify-between px-3 py-2 text-xs font-bold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition text-left cursor-pointer group"
                         >
                           <div className="flex items-center gap-2.5">
-                            <IconAccountUser className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                            <UserRound className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                             <span>Mon Profil & Statut</span>
                           </div>
                           <span className="text-[10px] text-slate-400 font-medium">Voir</span>
+                        </button>
+                        <button
+                          id="menu-btn-change-password"
+                          type="button"
+                          onClick={() => {
+                            setShowUserMenu(false);
+                            setProfileOpenPasswordFirst(true);
+                            setShowProfileModal(true);
+                          }}
+                          className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition text-left cursor-pointer"
+                        >
+                          <Key className="w-4 h-4 text-amber-500" />
+                          <span>Changer mon mot de passe</span>
                         </button>
 
                         {/* Cross-Device Phone Sync Shortcut */}
@@ -776,11 +851,15 @@ export const Header: React.FC<HeaderProps> = ({
       {/* User Profile Modal */}
       <UserProfileModal
         isOpen={showProfileModal}
-        onClose={() => setShowProfileModal(false)}
+        onClose={() => {
+          setShowProfileModal(false);
+          setProfileOpenPasswordFirst(false);
+        }}
         currentUser={currentUser || null}
         currency={currency}
         onNavigateToTab={(tab) => onTabChange(tab)}
         onSignOut={onSignOut}
+        initialShowPasswordForm={profileOpenPasswordFirst}
       />
     </header>
   );

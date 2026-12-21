@@ -24,6 +24,7 @@ import confetti from 'canvas-confetti';
 import { SMMService, ProviderAPIStatus, UserAccount } from '../types';
 import { getShareableAppOrigin } from '../lib/seo';
 import { authFetch } from '../lib/authSession';
+import { isSuperAdminAccount } from '../lib/subAdminUtils';
 
 interface ResellerAPITabProps {
   services: SMMService[];
@@ -140,8 +141,8 @@ export const ResellerAPITab: React.FC<ResellerAPITabProps> = ({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ userId: currentUser.uid }),
         });
-        const data = await res.json();
-        if (data.success && data.apiKey) {
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.success && data.apiKey) {
           setApiKey(data.apiKey);
           confetti({
             particleCount: 90,
@@ -193,7 +194,7 @@ export const ResellerAPITab: React.FC<ResellerAPITabProps> = ({
         body: JSON.stringify(body),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({ error: `Réponse invalide (HTTP ${res.status})` }));
       setApiResponseJSON(JSON.stringify(data, null, 2));
     } catch (err: any) {
       setApiResponseJSON(JSON.stringify({ error: err.message || 'Échec de connexion API' }, null, 2));
@@ -312,7 +313,7 @@ axios.post(API_URL, {
 
   const isAdmin = Boolean(
     currentUser &&
-      (currentUser.email?.toLowerCase() === 'paulgoliath79@gmail.com' || currentUser.role === 'sub_admin')
+      (isSuperAdminAccount(currentUser) || currentUser.role === 'sub_admin')
   );
 
   return (

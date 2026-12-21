@@ -13,10 +13,6 @@ export interface PaymentIconProps {
 export function getPaymentMethodKey(operator: string): string {
   const norm = (operator || '').toLowerCase();
   if (norm.includes('thiboostpay') || norm.includes('thiboost pay') || norm.includes('saspay')) return 'thiboostpay';
-  if (norm.includes('fapshi')) return 'fapshi';
-  if (norm.includes('paystack')) return 'paystack';
-  if (norm.includes('flutterwave')) return 'flutterwave';
-  if (norm.includes('cinetpay')) return 'cinetpay';
   if (norm.includes('manual') || norm.includes('manuel')) return 'manual';
   if (norm.includes('orange bank') || norm.includes('virement')) return 'orangebank';
   if (norm.includes('orange')) return 'orangemoney';
@@ -27,7 +23,7 @@ export function getPaymentMethodKey(operator: string): string {
   if (norm.includes('free money') || norm.includes('free')) return 'freemoney';
   if (norm.includes('visa')) return 'visa';
   if (norm.includes('mastercard')) return 'mastercard';
-  if (norm.includes('stripe') || norm.includes('carte bancaire') || norm.includes('carte')) return 'card';
+  if (norm.includes('carte bancaire') || norm.includes('carte')) return 'card';
   if (norm.includes('apple pay') || norm.includes('apple')) return 'applepay';
   if (norm.includes('google pay') || norm.includes('gpay')) return 'googlepay';
   if (norm.includes('crypto') || norm.includes('bitcoin') || norm.includes('btc')) return 'bitcoin';
@@ -76,43 +72,6 @@ export const PaymentIcon: React.FC<PaymentIconProps> = ({
           <rect width="40" height="40" rx="9" fill="#B45309" />
           <rect x="9" y="10" width="22" height="20" rx="3.5" fill="#FFFBEB" fillOpacity="0.18" stroke="#FEF3C7" strokeWidth="1.6" />
           <path d="M14 17H26M14 21.5H21.5M23.5 25L25.5 27L29 22.5" stroke="#FEF3C7" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-      );
-
-    case 'fapshi':
-      return (
-        <svg viewBox="0 0 40 40" className={className} style={style} fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="Fapshi">
-          <rect width="40" height="40" rx="9" fill="#065F46" />
-          <path d="M13 11H28V16H18V19H25V24H18V30H13V11Z" fill="#34D399" />
-        </svg>
-      );
-
-    case 'paystack':
-      return (
-        <svg viewBox="0 0 40 40" className={className} style={style} fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="Paystack">
-          <rect width="40" height="40" rx="9" fill="#011B33" />
-          <rect x="9" y="10" width="22" height="3.5" rx="1.5" fill="#00C3F7" />
-          <rect x="9" y="16.5" width="22" height="3.5" rx="1.5" fill="#00C3F7" />
-          <rect x="9" y="23" width="22" height="3.5" rx="1.5" fill="#00C3F7" />
-          <rect x="9" y="29" width="13" height="3.5" rx="1.5" fill="#00C3F7" />
-        </svg>
-      );
-
-    case 'flutterwave':
-      return (
-        <svg viewBox="0 0 40 40" className={className} style={style} fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="Flutterwave">
-          <rect width="40" height="40" rx="9" fill="#FFFBEB" stroke="#FDE68A" strokeWidth="1" />
-          <path d="M10 26C14 14 22 10 30 14C24 18 20 23 18 30C15 28 12 27 10 26Z" fill="#F5A623" />
-          <path d="M16 29C19 20 25 16 31 19C26 23 23 27 21 31L16 29Z" fill="#00AB4E" opacity="0.85" />
-        </svg>
-      );
-
-    case 'cinetpay':
-      return (
-        <svg viewBox="0 0 40 40" className={className} style={style} fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="CinetPay">
-          <rect width="40" height="40" rx="9" fill="#064E3B" />
-          <circle cx="20" cy="20" r="10" stroke="#10B981" strokeWidth="3.5" strokeDasharray="48 16" />
-          <circle cx="20" cy="20" r="3.5" fill="#FFFFFF" />
         </svg>
       );
     // -------------------------------------------------------------------------

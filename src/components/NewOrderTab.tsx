@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { authFetch } from '../lib/authSession';
+import { isSuperAdminAccount } from '../lib/subAdminUtils';
 import {
   Zap,
   Layers,
@@ -15,7 +16,6 @@ import {
   Info,
   ChevronRight,
   ChevronDown,
-  Filter,
   TrendingUp,
   ArrowRight,
   ArrowUpDown,
@@ -49,6 +49,7 @@ import {
   Tv,
   AtSign,
   Radio,
+  Search,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { SMMService, Platform, Currency, SMMOrder, UserAccount } from '../types';
@@ -73,10 +74,18 @@ interface NewOrderTabProps {
   services: SMMService[];
   balanceUSD: number;
   currency: Currency;
-  onOrderCreated: (order: SMMOrder, newBalanceUSD: number) => void;
-  onOpenDeposit: () => void;
+  onOrderCreated: (order: SMMOrder | SMMOrder[], newBalanceUSD: number) => void;
+  onOpenDeposit: (missingAmountUSD?: number) => void;
   preSelectedServiceId?: number | null;
   catalogSelectionTimestamp?: number;
+  reorderRequest?: {
+    serviceId: number;
+    link: string;
+    quantity: number;
+    comments?: string;
+    timestamp: number;
+  } | null;
+  onConsumeReorderRequest?: () => void;
   currentUser?: UserAccount | null;
   onRequireAuth?: () => void;
   vipStatus?: any;
@@ -90,13 +99,15 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
   onOpenDeposit,
   preSelectedServiceId,
   catalogSelectionTimestamp,
+  reorderRequest,
+  onConsumeReorderRequest,
   currentUser,
   onRequireAuth,
   vipStatus,
 }) => {
   const isAdmin = Boolean(
     currentUser &&
-      (currentUser.email?.toLowerCase() === 'paulgoliath79@gmail.com' || currentUser.role === 'sub_admin')
+      (isSuperAdminAccount(currentUser) || currentUser.role === 'sub_admin')
   );
   const [orderMode, setOrderMode] = useState<'single' | 'mass'>(() => {
     try {
@@ -148,14 +159,15 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const skipNextAutoQtyResetRef = React.useRef(false);
 
   // Synchronize immediately if a service is selected from the catalog
   React.useEffect(() => {
-    if (preSelectedServiceId) {
+    if (preSelectedServiceId && !reorderRequest) {
       const found = services.find((s) => s.id === preSelectedServiceId);
       if (found) {
         setSelectedPlatform(found.platform);
-        setSelectedCategory(found.category);
+        setSelectedCategory('all');
         setServiceSearchTerm('');
         setSelectedServiceId(found.id);
         // Do not prefill quantity: let the user enter whatever number they wish
@@ -171,7 +183,38 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
         }, 120);
       }
     }
-  }, [preSelectedServiceId, catalogSelectionTimestamp, services]);
+  }, [preSelectedServiceId, catalogSelectionTimestamp, reorderRequest, services]);
+
+  // Synchronize from 1-tap Reorder action in Orders history
+  React.useEffect(() => {
+    if (!reorderRequest) return;
+    const found = services.find((s) => s.id === reorderRequest.serviceId);
+    if (found) {
+      skipNextAutoQtyResetRef.current = true;
+      setSelectedPlatform(found.platform);
+      setSelectedActionType('all');
+      setSelectedCategory('all');
+      setServiceSearchTerm('');
+      setSelectedServiceId(found.id);
+    }
+    setOrderMode('single');
+    setTargetLink(reorderRequest.link || '');
+    setLinkTouched(Boolean(reorderRequest.link));
+    setQuantity(reorderRequest.quantity || (found?.min ?? 100));
+    setQuantityTouched(true);
+    setCustomComments(reorderRequest.comments || '');
+    setCommentsTouched(Boolean(reorderRequest.comments));
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    onConsumeReorderRequest?.();
+
+    setTimeout(() => {
+      const btnOrInput = document.getElementById('target-link-input');
+      if (btnOrInput) {
+        btnOrInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 120);
+  }, [reorderRequest, services, onConsumeReorderRequest]);
 
   // Count services per interaction type for current platform
   const actionTypeCounts = useMemo(() => {
@@ -181,45 +224,6 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
         : services.filter((s) => s.platform === selectedPlatform);
     return countServicesByActionType(relevantServices);
   }, [services, selectedPlatform]);
-
-  // Filter categories by selected platform and selected action type
-  const availableCategories = useMemo(() => {
-    const relevantServices = services.filter((s) => {
-      const matchPlt = selectedPlatform === 'all' || s.platform === selectedPlatform;
-      const matchAct =
-        selectedActionType === 'all' || getServiceActionType(s) === selectedActionType;
-      return matchPlt && matchAct;
-    });
-
-    const set = new Set<string>();
-    relevantServices.forEach((s) => set.add(s.category));
-    return Array.from(set);
-  }, [services, selectedPlatform, selectedActionType]);
-
-  // Counts of services per category for the selected platform & action type
-  const categoryCounts = useMemo(() => {
-    const counts: Record<string, number> = {};
-    const relevantServices = services.filter((s) => {
-      const matchPlt = selectedPlatform === 'all' || s.platform === selectedPlatform;
-      const matchAct =
-        selectedActionType === 'all' || getServiceActionType(s) === selectedActionType;
-      return matchPlt && matchAct;
-    });
-    relevantServices.forEach((s) => {
-      counts[s.category] = (counts[s.category] || 0) + 1;
-    });
-    return counts;
-  }, [services, selectedPlatform, selectedActionType]);
-
-  // Total services in currently selected platform and action type
-  const platformServicesCount = useMemo(() => {
-    return services.filter((s) => {
-      const matchPlt = selectedPlatform === 'all' || s.platform === selectedPlatform;
-      const matchAct =
-        selectedActionType === 'all' || getServiceActionType(s) === selectedActionType;
-      return matchPlt && matchAct;
-    }).length;
-  }, [services, selectedPlatform, selectedActionType]);
 
   // Filter and sort services by platform, action type, category & search term
   const filteredServices = useMemo(() => {
@@ -296,6 +300,10 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
   // Auto-sync quantity bounds & reset stale validation states when changing service
   React.useEffect(() => {
     if (!currentService) return;
+    if (skipNextAutoQtyResetRef.current) {
+      skipNextAutoQtyResetRef.current = false;
+      return;
+    }
     setErrorMessage(null);
     setQuantityTouched(false);
     const isPackageOrUnit =
@@ -368,15 +376,20 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
     );
   }, [quantity, currentService?.min, currentService?.max]);
 
+  const isVIP = Boolean(vipStatus?.isEligibleForDiscount);
+
   // Real-time Mass Order Validation
   const massOrderAnalysis = useMemo(() => {
     const analysis = validateMassOrderText(massOrderText, services);
+    const discountedTotal = Number(
+      (analysis.totalEstimatedCostUSD * (isVIP ? 0.85 : 1.0)).toFixed(4)
+    );
     return {
       ...analysis,
-      totalEstimatedCostUSD: analysis.totalEstimatedCostUSD,
+      totalEstimatedCostUSD: discountedTotal,
       baseTotalCostUSD: analysis.totalEstimatedCostUSD,
     };
-  }, [massOrderText, services]);
+  }, [massOrderText, services, isVIP]);
 
   // Cost calculation
   const totalQuantity = useMemo(() => {
@@ -388,7 +401,6 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
   }, [quantity, enableDripFeed, dripRuns]);
 
   const baseRateUSD = currentService?.ratePer1kUSD || 0;
-  const isVIP = Boolean(vipStatus?.isEligibleForDiscount);
   const effectiveRatePer1k = isVIP ? baseRateUSD * 0.85 : baseRateUSD;
 
   const isOther =
@@ -495,7 +507,7 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
     }
 
     if (!isBalanceSufficient) {
-      onOpenDeposit();
+      onOpenDeposit(missingAmountUSD);
       return;
     }
 
@@ -525,7 +537,11 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
         }),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        if (onRequireAuth) onRequireAuth();
+        throw new Error('Votre session a expiré. Veuillez vous reconnecter pour valider votre commande.');
+      }
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Erreur lors de la création de la commande.');
       }
@@ -604,13 +620,17 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           massOrders: parsedOrders,
-          discountMultiplier: 1.0,
+          discountMultiplier: isVIP ? 0.85 : 1.0,
           userId: currentUser?.uid,
           userEmail: currentUser?.email,
         }),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        if (onRequireAuth) onRequireAuth();
+        throw new Error('Votre session a expiré. Veuillez vous reconnecter pour valider votre lot.');
+      }
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Erreur lors de la commande groupée.');
       }
@@ -624,8 +644,8 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
       setSuccessMessage(
         `Lot de ${data.count} commandes groupées créé avec succès ! Total débité : ${formatCurrency(data.totalChargedUSD, currency)}`
       );
-      if (data.orders && data.orders[0]) {
-        onOrderCreated(data.orders[0], data.remainingBalanceUSD);
+      if (Array.isArray(data.orders) && data.orders.length > 0) {
+        onOrderCreated(data.orders, data.remainingBalanceUSD);
       }
     } catch (err: any) {
       setErrorMessage(err.message || 'Erreur lors du traitement de la commande groupée.');
@@ -677,12 +697,9 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 px-2 sm:pr-3 tabular-nums-data">
+        <div className="hidden sm:flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 px-2 sm:pr-3 tabular-nums-data">
           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-          <span className="font-semibold text-slate-700 dark:text-slate-300">
-            {isAdmin ? `${services.length} services actifs` : 'Services actifs'}
-          </span>
-          <span className="text-slate-400 hidden sm:inline">• Démarrage automatique instantané</span>
+          <span>Démarrage automatique instantané</span>
         </div>
       </div>
 
@@ -777,7 +794,7 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
                 </span>
               </div>
 
-              <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-1.5 sm:gap-2 pt-1">
+              <div className="flex flex-wrap gap-1.5 sm:gap-2 pt-0.5">
                 {(Object.keys(PLATFORMS_META) as Platform[]).map((plt) => {
                   const meta = PLATFORMS_META[plt];
                   const isSel = selectedPlatform === plt;
@@ -788,6 +805,7 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
                     <button
                       key={plt}
                       type="button"
+                      title={`${meta.name} (${count} options)`}
                       onClick={() => {
                         setSelectedPlatform(plt);
                         setSelectedCategory('all');
@@ -795,27 +813,23 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
                         const firstInPlt = services.find((s) => s.platform === plt);
                         if (firstInPlt) setSelectedServiceId(firstInPlt.id);
                       }}
-                      className={`relative flex flex-col items-center justify-center py-2 px-1.5 sm:py-2.5 sm:px-2 rounded-xl border text-center transition-all cursor-pointer group ${
+                      className={`inline-flex items-center gap-1.5 pl-1.5 pr-2.5 py-1.5 min-h-[36px] rounded-xl border text-left transition-all duration-150 cursor-pointer group ${
                         isSel
-                          ? 'bg-indigo-50/90 dark:bg-indigo-950/60 border-indigo-500 ring-2 ring-indigo-200 dark:ring-indigo-800 shadow-xs scale-[1.02]'
-                          : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200/80 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 hover:border-slate-300'
+                          ? 'bg-indigo-50 dark:bg-indigo-950/70 border-indigo-500 ring-2 ring-indigo-200/80 dark:ring-indigo-800/70 shadow-xs text-indigo-950 dark:text-indigo-100'
+                          : 'bg-slate-50/90 dark:bg-slate-800/50 border-slate-200/80 dark:border-slate-700/80 text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800 hover:border-slate-300 dark:hover:border-slate-600'
                       }`}
                     >
                       <PlatformIcon
                         platform={plt}
-                        className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg shadow-2xs mb-1 transition group-hover:scale-105 shrink-0"
+                        className="w-4 h-4 rounded-[5px] shadow-2xs shrink-0 transition-transform duration-150 group-hover:scale-110"
                       />
-                      <span className={`text-[11px] sm:text-xs font-bold truncate max-w-full leading-tight ${isSel ? 'text-indigo-950 dark:text-indigo-200 font-black' : 'text-slate-700 dark:text-slate-300'}`}>
+                      <span className={`text-[11px] sm:text-xs leading-none whitespace-nowrap ${isSel ? 'font-black' : 'font-semibold'}`}>
                         {meta.name}
                       </span>
-                      <span className="text-[9px] sm:text-[10px] text-slate-400 font-medium leading-none mt-0.5">
-                        {count} options
-                      </span>
-
                       {isSel && (
-                        <div className="absolute top-1 right-1 w-3.5 h-3.5 rounded-full bg-indigo-600 text-white flex items-center justify-center text-[9px] shadow-xs">
+                        <span className="w-3.5 h-3.5 rounded-full bg-indigo-600 text-white flex items-center justify-center shrink-0">
                           <Check className="w-2.5 h-2.5 stroke-[3]" />
-                        </div>
+                        </span>
                       )}
                     </button>
                   );
@@ -924,57 +938,27 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
                 </div>
               </div>
 
-              {/* DROPDOWN MENU FOR SERVICE TYPE / CATEGORY */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label htmlFor="service-category-select" className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
-                    <Filter className="w-3.5 h-3.5 text-indigo-500" />
-                    <span>Type de Service / Catégorie ({availableCategories.length}) :</span>
-                  </label>
-                  {selectedCategory !== 'all' && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedCategory('all');
-                        const firstInPlt = services.find((s) => selectedPlatform === 'all' || s.platform === selectedPlatform);
-                        if (firstInPlt) setSelectedServiceId(firstInPlt.id);
-                      }}
-                      className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-                    >
-                      Voir tous les types
-                    </button>
-                  )}
-                </div>
-
-                <div className="relative">
-                  <select
-                    id="service-category-select"
-                    value={selectedCategory}
-                    onChange={(e) => {
-                      const newCat = e.target.value;
-                      setSelectedCategory(newCat);
-                      const firstInCat = services.find(
-                        (s) =>
-                          (selectedPlatform === 'all' || s.platform === selectedPlatform) &&
-                          (newCat === 'all' || s.category === newCat)
-                      );
-                      if (firstInCat) setSelectedServiceId(firstInCat.id);
-                    }}
-                    className="w-full bg-slate-50/90 dark:bg-slate-800/90 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 text-xs sm:text-sm font-bold rounded-xl pl-3.5 pr-9 py-2.5 sm:py-3 focus:ring-2 focus:ring-indigo-500 focus:outline-none cursor-pointer transition shadow-2xs"
+              {/* SEARCH INPUT BY NAME OR #ID */}
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="service-search-input"
+                  type="text"
+                  value={serviceSearchTerm}
+                  onChange={(e) => setServiceSearchTerm(e.target.value)}
+                  placeholder="Rechercher rapidement une formule par nom ou #ID (ex: vues, 6635)..."
+                  className="w-full min-h-[44px] bg-slate-50/90 dark:bg-slate-800/90 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 text-xs sm:text-sm font-medium rounded-xl pl-10 pr-10 py-2.5 focus:ring-2 focus:ring-indigo-500 focus:outline-none placeholder:text-slate-400 dark:placeholder:text-slate-500 transition shadow-2xs"
+                />
+                {serviceSearchTerm && (
+                  <button
+                    type="button"
+                    onClick={() => setServiceSearchTerm('')}
+                    aria-label="Effacer la recherche"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700 transition cursor-pointer"
                   >
-                    <option value="all" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
-                      {isAdmin || selectedPlatform !== 'all'
-                        ? `🌟 Tous les types de services (${platformServicesCount} services disponibles)`
-                        : '🌟 Tous les types de services'}
-                    </option>
-                    {availableCategories.map((cat) => (
-                      <option key={cat} value={cat} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
-                        📁 {cat} ({categoryCounts[cat] || 0} service{(categoryCounts[cat] || 0) > 1 ? 's' : ''})
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDown className="w-4 h-4 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                </div>
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
 
               {/* Service Dropdown with enhanced rate & speed details */}
@@ -993,9 +977,10 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
                       const act = ACTION_TYPES_CONFIG[getServiceActionType(s)];
                       const sIsUnit = s.platform === 'other' || (s.min === 1 && s.max === 1);
                       const unitSuffix = sIsUnit ? '/ unité' : '/ 1 000';
+                      const effectiveRate = isVIP ? s.ratePer1kUSD * 0.85 : s.ratePer1kUSD;
                       return (
                         <option key={s.id} value={s.id} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
-                          {act.icon} #{s.id} — {s.name} • {formatCurrency(s.ratePer1kUSD, currency)} {unitSuffix}
+                          {act.icon} #{s.id} — {s.name} • {formatCurrency(effectiveRate, currency)} {unitSuffix}
                         </option>
                       );
                     })}
@@ -1219,8 +1204,8 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
                 <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5 flex items-center justify-between">
                   <span>Quantité à booster</span>
                   <span className="text-[11px] text-slate-500 font-normal">
-                    Min : <strong className="text-slate-800 dark:text-slate-200 font-bold">{currentService?.min.toLocaleString()}</strong> — Max :{' '}
-                    <strong className="text-slate-800 dark:text-slate-200 font-bold">{currentService?.max.toLocaleString()}</strong>
+                    Min : <strong className="text-slate-800 dark:text-slate-200 font-bold">{(currentService?.min ?? 10).toLocaleString()}</strong> — Max :{' '}
+                    <strong className="text-slate-800 dark:text-slate-200 font-bold">{(currentService?.max ?? 1000000).toLocaleString()}</strong>
                   </span>
                 </label>
 
@@ -1231,7 +1216,7 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
                     min={currentService?.min || 10}
                     max={currentService?.max || 1000000}
                     value={quantity}
-                    placeholder={`Saisissez le nombre souhaité (ex: ${currentService?.min.toLocaleString() || '100'} à ${currentService?.max.toLocaleString() || '100 000'})`}
+                    placeholder={`Saisissez le nombre souhaité (ex: ${(currentService?.min ?? 100).toLocaleString()} à ${(currentService?.max ?? 100000).toLocaleString()})`}
                     onBlur={() => setQuantityTouched(true)}
                     onChange={(e) => {
                       const valStr = e.target.value;
@@ -1257,7 +1242,7 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
 
                 {quantityTouched && quantity === '' && (
                   <p className="text-[11px] text-amber-600 dark:text-amber-400 mt-1.5 font-semibold">
-                    Veuillez saisir le nombre d'unités souhaité (minimum : {currentService?.min.toLocaleString() || 10}).
+                    Veuillez saisir le nombre d'unités souhaité (minimum : {(currentService?.min ?? 10).toLocaleString()}).
                   </p>
                 )}
 
@@ -1265,6 +1250,36 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
                   <p className="text-[11px] text-rose-600 dark:text-rose-400 mt-1.5 font-semibold">
                     {quantityValidation.error}
                   </p>
+                )}
+
+                {/* Quick-pick quantity chips */}
+                {!isOther && !isCommentsService && currentService && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                    {Array.from(new Set([currentService.min, 500, 1000, 5000, 10000]))
+                      .filter((val) => val >= currentService.min && val <= currentService.max)
+                      .sort((a, b) => a - b)
+                      .map((presetQty) => {
+                        const isSelQty = quantity === presetQty;
+                        return (
+                          <button
+                            key={presetQty}
+                            type="button"
+                            onClick={() => {
+                              setQuantity(presetQty);
+                              setQuantityTouched(true);
+                              if (errorMessage) setErrorMessage(null);
+                            }}
+                            className={`min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-extrabold tabular-nums border transition cursor-pointer ${
+                              isSelQty
+                                ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
+                                : 'bg-slate-50 dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-indigo-400 hover:bg-indigo-50/50 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            {presetQty === currentService.min ? `Min (${presetQty.toLocaleString('fr-FR')})` : presetQty.toLocaleString('fr-FR')}
+                          </button>
+                        );
+                      })}
+                  </div>
                 )}
 
               </div>
@@ -1336,7 +1351,7 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
                     if (!currentUser) {
                       if (onRequireAuth) onRequireAuth();
                     } else if (!isBalanceSufficient) {
-                      onOpenDeposit();
+                      onOpenDeposit(missingAmountUSD);
                     }
                   }}
                   disabled={
@@ -1412,6 +1427,7 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
           {/* Right Column: Order Summary Spec & Peace of Mind (High Conversion Box) */}
           <div className="space-y-4">
             {/* Live Order Quotation Card */}
+            {currentService && (
             <div className="bg-gradient-to-br from-indigo-50/90 via-white to-purple-50/50 dark:from-slate-900 dark:via-slate-900 dark:to-indigo-950/60 p-5 sm:p-6 rounded-3xl border-2 border-indigo-200/80 dark:border-indigo-900 shadow-sm space-y-4">
               <div className="flex items-center justify-between pb-3 border-b border-indigo-100 dark:border-slate-800">
                 <span className="text-xs font-black text-indigo-950 dark:text-indigo-200 uppercase tracking-wider flex items-center gap-1.5">
@@ -1451,7 +1467,7 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
                     Option Refill
                   </div>
                   <div className="font-bold text-emerald-600 dark:text-emerald-400 mt-0.5 truncate">
-                    {currentService.refillDays > 0 ? `${currentService.refillDays}j Refill` : 'Standard'}
+                    {(currentService.refillDays || 0) > 0 ? `${currentService.refillDays}j Refill` : 'Standard'}
                   </div>
                 </div>
 
@@ -1533,7 +1549,7 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
                   <div className="pt-2">
                     <button
                       type="button"
-                      onClick={onOpenDeposit}
+                      onClick={() => onOpenDeposit(missingAmountUSD)}
                       className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-black text-xs flex items-center justify-center gap-2 transition shadow-sm cursor-pointer"
                     >
                       <Zap className="w-4 h-4" />
@@ -1553,6 +1569,7 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
                 )}
               </div>
             </div>
+            )}
 
             {/* Satisfaction Guarantee & Security Box */}
             <div className="bg-white dark:bg-slate-900 p-5 rounded-3xl border border-slate-200/80 dark:border-slate-800 shadow-xs space-y-3 text-xs">
@@ -1649,23 +1666,37 @@ export const NewOrderTab: React.FC<NewOrderTabProps> = ({
               </div>
             </div>
 
-            <button
-              id="submit-mass-order-btn"
-              type="submit"
-              disabled={
-                submitting ||
-                massOrderAnalysis.validCount === 0 ||
-                massOrderAnalysis.invalidCount > 0 ||
-                balanceUSD < massOrderAnalysis.totalEstimatedCostUSD
-              }
-              className="w-full py-3.5 px-6 rounded-2xl font-bold text-sm bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white shadow-md disabled:from-slate-200 disabled:to-slate-200 dark:disabled:from-slate-800 dark:disabled:to-slate-800 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-600 dark:disabled:text-slate-300 disabled:cursor-not-allowed transition cursor-pointer"
-            >
-              {submitting ? (
-                'Validation du lot...'
-              ) : (
-                `Exécuter le lot groupé (${formatCurrency(massOrderAnalysis.totalEstimatedCostUSD, currency)})`
-              )}
-            </button>
+            {currentUser && balanceUSD < massOrderAnalysis.totalEstimatedCostUSD ? (
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenDeposit(Math.max(0, massOrderAnalysis.totalEstimatedCostUSD - balanceUSD))
+                }
+                className="w-full py-3.5 px-6 rounded-2xl font-bold text-sm bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white shadow-md flex items-center justify-center gap-2 transition cursor-pointer"
+              >
+                <Zap className="w-4 h-4" />
+                <span>
+                  Solde insuffisant ({formatCurrency(balanceUSD, currency)}) • Recharger mon compte
+                </span>
+              </button>
+            ) : (
+              <button
+                id="submit-mass-order-btn"
+                type="submit"
+                disabled={
+                  submitting ||
+                  massOrderAnalysis.validCount === 0 ||
+                  massOrderAnalysis.invalidCount > 0
+                }
+                className="w-full py-3.5 px-6 rounded-2xl font-bold text-sm bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white shadow-md disabled:from-slate-200 disabled:to-slate-200 dark:disabled:from-slate-800 dark:disabled:to-slate-800 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-600 dark:disabled:text-slate-300 disabled:cursor-not-allowed transition cursor-pointer"
+              >
+                {submitting ? (
+                  'Validation du lot...'
+                ) : (
+                  `Exécuter le lot groupé (${formatCurrency(massOrderAnalysis.totalEstimatedCostUSD, currency)})`
+                )}
+              </button>
+            )}
           </form>
         </div>
       )}

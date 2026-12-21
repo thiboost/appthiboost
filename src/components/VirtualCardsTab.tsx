@@ -55,7 +55,7 @@ interface VirtualCardsTabProps {
   currency: Currency;
   currentUser: UserAccount | null;
   onRequireAuth: () => void;
-  onOpenDeposit: () => void;
+  onOpenDeposit: (missingAmountUSD?: number) => void;
   onWalletMutation: (newBalanceUSD: number, txn: WalletTransaction) => void;
 }
 
@@ -73,6 +73,7 @@ export const VirtualCardsTab: React.FC<VirtualCardsTabProps> = ({
   const [creationFeeXAF, setCreationFeeXAF] = useState<number>(5000);
   const [minInitialUSD, setMinInitialUSD] = useState<number>(5.0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [missingDepositUSD, setMissingDepositUSD] = useState<number | undefined>(undefined);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [showCreateForm, setShowCreateForm] = useState<boolean>(false);
   const [isUploadingId, setIsUploadingId] = useState<boolean>(false);
@@ -209,6 +210,7 @@ export const VirtualCardsTab: React.FC<VirtualCardsTabProps> = ({
   const handleFundOrWithdraw = async (type: 'fund' | 'withdraw') => {
     if (!activeCard || !currentUser?.uid) return;
     setErrorMsg(null);
+    setMissingDepositUSD(undefined);
     setSuccessMsg(null);
     const amountUSD = Number(fundAmountInput);
     if (isNaN(amountUSD) || amountUSD < 1) {
@@ -216,6 +218,7 @@ export const VirtualCardsTab: React.FC<VirtualCardsTabProps> = ({
       return;
     }
     if (type === 'fund' && balanceUSD < amountUSD) {
+      setMissingDepositUSD(Math.max(0, amountUSD - balanceUSD));
       setErrorMsg(`Solde portefeuille insuffisant ($${balanceUSD.toFixed(2)} USD). Veuillez recharger votre portefeuille.`);
       return;
     }
@@ -290,6 +293,7 @@ export const VirtualCardsTab: React.FC<VirtualCardsTabProps> = ({
   const handleCreateCard = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    setMissingDepositUSD(undefined);
     setSuccessMsg(null);
 
     if (!currentUser?.uid) {
@@ -300,6 +304,7 @@ export const VirtualCardsTab: React.FC<VirtualCardsTabProps> = ({
     const totalNeeded = Number((Number(formState.initialAmountUSD || 0) + creationFeeUSD).toFixed(4));
     if (balanceUSD < totalNeeded) {
       const totalNeededXAF = Math.round(totalNeeded * 600);
+      setMissingDepositUSD(Math.max(0, totalNeeded - balanceUSD));
       setErrorMsg(
         `Solde portefeuille insuffisant (${formatCurrency(balanceUSD, currency)}). Il vous faut ${totalNeededXAF.toLocaleString('fr-FR')} FCFA ($${totalNeeded.toFixed(
           2
@@ -366,7 +371,7 @@ export const VirtualCardsTab: React.FC<VirtualCardsTabProps> = ({
           <div className="flex gap-2">
             <button
               type="button"
-              onClick={onOpenDeposit}
+              onClick={() => onOpenDeposit()}
               className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold transition cursor-pointer"
             >
               Recharger Solde
@@ -399,7 +404,7 @@ export const VirtualCardsTab: React.FC<VirtualCardsTabProps> = ({
           {errorMsg.toLowerCase().includes('insuffisant') && (
             <button
               type="button"
-              onClick={onOpenDeposit}
+              onClick={() => onOpenDeposit(missingDepositUSD)}
               className="self-start sm:self-center shrink-0 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black cursor-pointer"
             >
               Recharger mon solde

@@ -19,3 +19,5 @@ server/auto_checkouts.json
 server/email_config.json
 server/web_push_subscriptions.json
 server/kyc_uploads/
+server/.auth_session_secret
+server/.payment_session_secret

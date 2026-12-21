@@ -27,9 +27,9 @@ import {
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { getShareableAppOrigin } from '../lib/seo';
-import { UserAccount, Currency, ReferralWithdrawalRequest } from '../types';
+import { UserAccount, Currency, ReferralWithdrawalRequest, WalletTransaction } from '../types';
 import { formatCurrency } from '../lib/formatters';
-import { db, doc, getDoc, updateDoc, setDoc, arrayUnion, collection, query, where, onSnapshot } from '../firebase';
+import { db, doc, updateDoc, setDoc, arrayUnion, onSnapshot } from '../firebase';
 import { PaymentIcon } from './PaymentIcon';
 import { authFetch } from '../lib/authSession';
 
@@ -38,6 +38,7 @@ interface ReferralTabProps {
   currency: Currency;
   onOpenAuth: () => void;
   onOpenDeposit: () => void;
+  onWalletConverted?: (newBalanceUSD: number, txn: WalletTransaction) => void;
 }
 
 const XAF_PER_USD = 600;
@@ -48,6 +49,7 @@ export const ReferralTab: React.FC<ReferralTabProps> = ({
   currency,
   onOpenAuth,
   onOpenDeposit,
+  onWalletConverted,
 }) => {
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
@@ -316,50 +318,75 @@ export const ReferralTab: React.FC<ReferralTabProps> = ({
     try {
       setIsConvertingToWallet(true);
       setConfirmConvert(false);
-      const userRef = doc(db, 'users', currentUser.uid);
-      const newWithdrawableUSD = 0;
-      const newWalletBalanceUSD = Number(((currentUser.walletBalanceUSD || 0) + requestedUSD).toFixed(2));
 
-      const convertTxId = `TXN-REFCONV-${Date.now().toString(36).toUpperCase()}`;
+      // 1. Server-authoritative wallet credit so orders immediately recognize the new balance
+      const srvRes = await authFetch('/api/referral/convert-to-wallet', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: currentUser.uid,
+          amountUSD: requestedUSD,
+        }),
+      });
+      const srvData = await srvRes.json().catch(() => null);
+      if (!srvRes.ok || !srvData?.success) {
+        throw new Error(srvData?.error || 'Impossible de convertir le solde pour le moment.');
+      }
+
+      const creditedUSD = Number(srvData.creditedUSD || requestedUSD);
+      const serverNewBalanceUSD = Number(
+        typeof srvData.balanceUSD === 'number'
+          ? srvData.balanceUSD
+          : (currentUser.walletBalanceUSD || 0) + creditedUSD
+      );
+      const convertTxId = srvData.transaction?.id || `TXN-REFCONV-${Date.now().toString(36).toUpperCase()}`;
+
+      // 2. Update Firestore user profile & transactions
+      const userRef = doc(db, 'users', currentUser.uid);
       await updateDoc(userRef, {
-        walletBalanceUSD: newWalletBalanceUSD,
-        referralWithdrawableUSD: newWithdrawableUSD,
-        referralTotalWithdrawnUSD: (currentUser.referralTotalWithdrawnUSD || 0) + requestedUSD,
+        walletBalanceUSD: serverNewBalanceUSD,
+        referralWithdrawableUSD: 0,
+        referralTotalWithdrawnUSD: (currentUser.referralTotalWithdrawnUSD || 0) + creditedUSD,
         referralHistory: arrayUnion({
           id: convertTxId,
           refereeEmail: 'Conversion interne',
           depositAmountUSD: 0,
-          bonusEarnedUSD: -requestedUSD,
+          bonusEarnedUSD: -creditedUSD,
           date: new Date().toISOString(),
           method: 'Conversion Solde ThiBoost Pay',
           txId: convertTxId,
         }),
       });
 
-      // Also persist in transactions collection
-      await setDoc(doc(db, 'transactions', convertTxId), {
+      const txRecord: WalletTransaction = srvData.transaction || {
         id: convertTxId,
         userId: currentUser.uid,
-        amountUSD: requestedUSD,
+        amountUSD: creditedUSD,
         method: 'Commissions Parrainage',
         status: 'Completed',
         date: new Date().toISOString(),
         type: 'Bonus',
         invoiceNumber: `INV-${convertTxId}`,
         notes: `Conversion directe de gains de parrainage (${requestedXAF.toLocaleString('fr-FR')} FCFA) en solde de commande.`,
-      });
+      };
+
+      await setDoc(doc(db, 'transactions', convertTxId), txRecord, { merge: true }).catch(() => {});
+
+      if (onWalletConverted) {
+        onWalletConverted(serverNewBalanceUSD, txRecord);
+      }
 
       setWithdrawableUSD(0);
       confetti({ particleCount: 50, spread: 60 });
       setConversionFeedback({
         type: 'success',
-        text: `Bravo ! $${requestedUSD.toFixed(2)} USD (${requestedXAF.toLocaleString('fr-FR')} FCFA) ont été crédités sur votre solde principal ThiBoost Pay.`,
+        text: `Bravo ! $${creditedUSD.toFixed(2)} USD (${requestedXAF.toLocaleString('fr-FR')} FCFA) ont été crédités sur votre solde principal ThiBoost Pay.`,
       });
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
       setConversionFeedback({
         type: 'error',
-        text: 'Impossible de convertir le solde pour le moment.',
+        text: err?.message || 'Impossible de convertir le solde pour le moment.',
       });
     } finally {
       setIsConvertingToWallet(false);

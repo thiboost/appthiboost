@@ -62,10 +62,20 @@ export async function persistActiveSessionAcrossDevices(account: UserAccount): P
     broadcastSession(safeAccount);
   } catch {}
 
-  // 2. Refresh or exchange signed server session only via verified Firebase token or active HMAC token
+  // 2. Refresh or exchange signed server session only via matching Firebase token or active HMAC token
   try {
-    const firebaseIdToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => null) : null;
-    if (!firebaseIdToken && !getInMemorySessionToken()) {
+    const existingSessionToken = getInMemorySessionToken();
+    const isAdminOrSubAdmin = account.role === 'admin' || account.role === 'sub_admin';
+    const canUseFirebaseToken = Boolean(
+      !isAdminOrSubAdmin &&
+      !existingSessionToken &&
+      auth.currentUser &&
+      auth.currentUser.uid.toLowerCase() === account.uid.toLowerCase()
+    );
+    const firebaseIdToken = canUseFirebaseToken
+      ? await auth.currentUser!.getIdToken().catch(() => null)
+      : null;
+    if (!firebaseIdToken && !existingSessionToken) {
       return;
     }
     const res = await authFetch('/api/auth/session', {
@@ -85,24 +95,39 @@ export async function persistActiveSessionAcrossDevices(account: UserAccount): P
 }
 
 /**
- * Checks if a verified session is available from the server (e.g. HttpOnly cookie or bearer token)
+ * Checks if a verified session is available from the server (e.g. HttpOnly cookie or bearer token),
+ * distinguishing explicit unauthenticated responses from temporary network/server errors.
  */
-export async function checkServerSession(): Promise<UserAccount | null> {
+export async function checkServerSessionStatus(): Promise<{
+  account: UserAccount | null;
+  networkError: boolean;
+}> {
   try {
     const res = await authFetch('/api/auth/session');
+    if (res.status >= 500) {
+      return { account: null, networkError: true };
+    }
     if (res.ok) {
       const data = await res.json();
       if (data?.token) {
         setInMemorySessionToken(data.token);
       }
       if (data.success && data.account) {
-        return data.account as UserAccount;
+        return { account: data.account as UserAccount, networkError: false };
       }
     }
+    return { account: null, networkError: false };
   } catch {
-    // ignore
+    return { account: null, networkError: true };
   }
-  return null;
+}
+
+/**
+ * Checks if a verified session is available from the server (e.g. HttpOnly cookie or bearer token)
+ */
+export async function checkServerSession(): Promise<UserAccount | null> {
+  const { account } = await checkServerSessionStatus();
+  return account;
 }
 
 /**

@@ -28,6 +28,7 @@ import { TranslationModal } from './components/TranslationModal';
 import { DeviceSyncModal } from './components/DeviceSyncModal';
 import {
   checkServerSession,
+  checkServerSessionStatus,
   claimDeviceSyncSession,
   persistActiveSessionAcrossDevices,
 } from './services/deviceSyncService';
@@ -38,13 +39,14 @@ import { formatCurrency } from './lib/formatters';
 import { getVIPDiscountStatus } from './lib/loyaltyDiscount';
 import { useTheme } from './lib/theme';
 import { canonicalizeAndDeduplicateTransactions } from './lib/transactionUtils';
-import { getPhoneVariants, resolveEffectiveUserRole } from './lib/subAdminUtils';
+import { getPhoneVariants, resolveEffectiveUserRole, isSuperAdminAccount, isSuperAdminIdentity } from './lib/subAdminUtils';
 import { registerServiceWorker } from './services/pushNotificationService';
 import { syncDocumentSeo } from './lib/seo';
 import {
   authFetch,
   clearInMemoryAuthTokens,
   exchangeFirebaseUserForServerSession,
+  getInMemorySessionToken,
 } from './lib/authSession';
 import {
   auth,
@@ -73,7 +75,7 @@ import {
   UserAccount,
   FloatingNotification,
 } from './types';
-import { ArrowRight } from 'lucide-react';
+import { ArrowRight, Zap, LayoutGrid, ClipboardList, Smartphone, ShieldCheck, Plus } from 'lucide-react';
 import {
   IconQuickOrder,
   IconCatalogGrid,
@@ -174,25 +176,25 @@ const VALID_APP_TABS = new Set([
 ]);
 
 const getInitialActiveTab = (): string => {
-  if (typeof window === 'undefined') return 'landing';
+  if (typeof window === 'undefined') return 'new-order';
   try {
     const params = new URLSearchParams(window.location.search);
     const tabParam = params.get('tab');
     if (tabParam && VALID_APP_TABS.has(tabParam) && tabParam !== 'admin') {
-      return tabParam;
+      return tabParam === 'landing' ? 'new-order' : tabParam;
     }
     const sessionTab = sessionStorage.getItem(ACTIVE_TAB_STORAGE_KEY);
-    if (sessionTab && VALID_APP_TABS.has(sessionTab)) {
+    if (sessionTab && VALID_APP_TABS.has(sessionTab) && sessionTab !== 'landing') {
       return sessionTab;
     }
     const localTab = localStorage.getItem(ACTIVE_TAB_STORAGE_KEY);
-    if (localTab && VALID_APP_TABS.has(localTab)) {
+    if (localTab && VALID_APP_TABS.has(localTab) && localTab !== 'landing') {
       return localTab;
     }
   } catch {
     // ignore storage errors
   }
-  return 'landing';
+  return 'new-order';
 };
 
 export default function App() {
@@ -271,16 +273,23 @@ export default function App() {
   const [preSelectedServiceId, setPreSelectedServiceId] = useState<number | null>(null);
   const [catalogSelectionTimestamp, setCatalogSelectionTimestamp] = useState<number>(0);
   const [invoiceTxn, setInvoiceTxn] = useState<WalletTransaction | null>(null);
+  const [depositPrefillFCFA, setDepositPrefillFCFA] = useState<number | null>(null);
+  const [depositContextNote, setDepositContextNote] = useState<string | null>(null);
+  const [reorderRequest, setReorderRequest] = useState<{
+    serviceId: number;
+    link: string;
+    quantity: number;
+    comments?: string;
+    timestamp: number;
+  } | null>(null);
 
   // VIP Discount Status calculation (>10 recharges in last 2 months = 25% discount, or admin privileged VIP)
   const vipStatus = React.useMemo(() => {
     return getVIPDiscountStatus(transactions, currentUser);
   }, [transactions, currentUser]);
 
-  // Admin permissions check: ONLY paulgoliath79@gmail.com is Master / Principal Admin
-  const isSuperAdmin = Boolean(
-    currentUser && currentUser.email?.toLowerCase() === 'paulgoliath79@gmail.com'
-  );
+  // Admin permissions check: ONLY phone account 681356639 is Master / Principal Admin
+  const isSuperAdmin = isSuperAdminAccount(currentUser);
   const isSubAdmin = Boolean(currentUser && !isSuperAdmin && currentUser.role === 'sub_admin');
   const isAdmin = isSuperAdmin || isSubAdmin;
 
@@ -341,44 +350,6 @@ export default function App() {
 
   const handleClearAllNotifications = () => {
     setNotifications([]);
-  };
-
-  // Demo Trigger for testing Deposit notification
-  const handleTriggerDemoDeposit = () => {
-    const randomAmountUSD = [25, 50, 100, 150][Math.floor(Math.random() * 4)];
-    const methods = ['Orange Money (OM)', 'MTN Mobile Money (MoMo)', 'Carte Visa'];
-    const selectedMethod = methods[Math.floor(Math.random() * methods.length)];
-    const txnId = `TXN-DEMO-${Math.floor(10000 + Math.random() * 90000)}`;
-
-    pushNotification({
-      type: 'deposit_success',
-      title: 'Dépôt Validé avec Succès ! 💰',
-      message: `Votre recharge de ${formatCurrency(randomAmountUSD, currency)} a été confirmée et créditée sur votre portefeuille via ${selectedMethod}.`,
-      amountUSD: randomAmountUSD,
-      currency: currency,
-      txId: txnId,
-    });
-  };
-
-  // Demo Trigger for testing Order Completed notification
-  const handleTriggerDemoOrder = () => {
-    const sampleServices = [
-      { name: 'TikTok Vues Express Haute Rétention', platform: 'tiktok' as const, qty: 5000 },
-      { name: 'Instagram Followers HQ Garantie 30j', platform: 'instagram' as const, qty: 1000 },
-      { name: 'Facebook Likes & Abonnés Page', platform: 'facebook' as const, qty: 500 },
-      { name: 'YouTube Vues Monétisables 4K', platform: 'youtube' as const, qty: 2500 },
-    ];
-    const item = sampleServices[Math.floor(Math.random() * sampleServices.length)];
-    const orderId = `ORD-DEMO-${Math.floor(1000 + Math.random() * 9000)}`;
-
-    pushNotification({
-      type: 'order_completed',
-      title: 'Commande Terminée & Livrée ! 🚀',
-      message: `La livraison de votre commande #${orderId} (${item.qty.toLocaleString()} ${item.name}) a été effectuée à 100%.`,
-      serviceName: item.name,
-      platform: item.platform,
-      orderId: orderId,
-    });
   };
 
   // Register Service Worker for Web Push notifications (runs in background even if app is closed)
@@ -476,11 +447,15 @@ export default function App() {
     if (mainEl) mainEl.scrollTop = 0;
   }, [activeTab, tabSessionKey]);
 
-  // Automatically open registration modal on app launch for any unauthenticated visitor
+  // Automatically open registration or login modal on app launch for any unauthenticated visitor
   useEffect(() => {
     if (!authHydrated || showSplashScreen || isClaimingSync) return;
     if (!currentUser && !isDeviceSyncModalOpen && !isTranslationModalOpen && !isAuthModalOpen) {
-      setAuthModalMode('signup');
+      let hasRememberedAccount = false;
+      try {
+        hasRememberedAccount = Boolean(localStorage.getItem('thiboost_last_login_identifier'));
+      } catch {}
+      setAuthModalMode(hasRememberedAccount ? 'signin' : 'signup');
       setIsAuthModalOpen(true);
     }
   }, [
@@ -525,7 +500,68 @@ export default function App() {
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       if (firebaseUser) {
-        exchangeFirebaseUserForServerSession(firebaseUser).catch(() => {});
+        // Prevent a lingering Firebase Google user from overwriting an active Admin / phone / email HMAC session
+        try {
+          const activeTok = getInMemorySessionToken();
+          let savedAdminCandidate: UserAccount | null = null;
+          try {
+            const rawSaved = localStorage.getItem('thiboost_phone_user_session');
+            if (rawSaved) {
+              const parsed = JSON.parse(rawSaved);
+              if (
+                parsed?.uid &&
+                (parsed.role === 'admin' || parsed.role === 'sub_admin' || isSuperAdminIdentity(parsed))
+              ) {
+                savedAdminCandidate = parsed;
+              }
+            }
+          } catch {}
+
+          if (activeTok) {
+            const { account: activeServerAccount, networkError } = await checkServerSessionStatus();
+            if (
+              activeServerAccount &&
+              activeServerAccount.uid &&
+              activeServerAccount.uid.toLowerCase() !== firebaseUser.uid.toLowerCase()
+            ) {
+              const keptRole: 'user' | 'admin' | 'sub_admin' =
+                activeServerAccount.role === 'admin' && isSuperAdminIdentity(activeServerAccount)
+                  ? 'admin'
+                  : activeServerAccount.role === 'sub_admin'
+                  ? 'sub_admin'
+                  : await resolveEffectiveUserRole(activeServerAccount);
+              const keptAccount: UserAccount = { ...activeServerAccount, role: keptRole };
+              setCurrentUser(keptAccount);
+              setBalanceUSD(Number(keptAccount.walletBalanceUSD || 0));
+              setAuthHydrated(true);
+              try {
+                localStorage.setItem('thiboost_phone_user_session', JSON.stringify(keptAccount));
+              } catch {}
+              // Sign out the lingering Firebase user so it cannot hijack future reloads on mobile
+              if (keptRole === 'admin' || keptRole === 'sub_admin') {
+                signOut(auth).catch(() => {});
+              }
+              return;
+            }
+            if (
+              networkError &&
+              savedAdminCandidate &&
+              savedAdminCandidate.uid.toLowerCase() !== firebaseUser.uid.toLowerCase()
+            ) {
+              setCurrentUser(savedAdminCandidate);
+              setBalanceUSD(Number(savedAdminCandidate.walletBalanceUSD || 0));
+              setAuthHydrated(true);
+              return;
+            }
+          }
+        } catch {}
+
+        let pendingReferralCode: string | null = null;
+        try {
+          const rawRef = (localStorage.getItem('thiboost_pending_referral') || '').trim().toUpperCase();
+          if (rawRef.length >= 3) pendingReferralCode = rawRef;
+        } catch {}
+        await exchangeFirebaseUserForServerSession(firebaseUser, pendingReferralCode).catch(() => {});
         const userDocRef = doc(db, 'users', firebaseUser.uid);
         let userSnap;
         try {
@@ -547,9 +583,12 @@ export default function App() {
           role: userData?.role,
         });
 
-        const isSuperAdmin = Boolean(
-          firebaseUser.email?.toLowerCase() === 'paulgoliath79@gmail.com'
-        );
+        const isSuperAdmin = isSuperAdminAccount({
+          uid: firebaseUser.uid,
+          email: isInternalPhone ? (userData?.email || null) : firebaseUser.email,
+          phoneNumber: userData?.phoneNumber || extractedPhoneNum || null,
+          role: resolvedRole,
+        });
         const isSubAdmin = !isSuperAdmin && resolvedRole === 'sub_admin';
 
         // Guaranteed sync: if user document does not exist in Firestore yet, provision it immediately
@@ -628,69 +667,110 @@ export default function App() {
           persistActiveSessionAcrossDevices(account);
         } catch (e) {}
       } else {
-        // 1. Vérification si un compte données téléphone est connecté en local
-        const savedPhoneSession = localStorage.getItem('thiboost_phone_user_session');
-        if (savedPhoneSession) {
-          try {
-            const parsed = JSON.parse(savedPhoneSession);
-            if (parsed && parsed.uid) {
-              setCurrentUser(parsed);
-              setBalanceUSD(parsed.walletBalanceUSD || 0);
-              setAuthHydrated(true);
-              resolveEffectiveUserRole(parsed).then((effectiveRole) => {
-                if (effectiveRole !== parsed.role) {
-                  const updatedAccount = { ...parsed, role: effectiveRole };
-                  setCurrentUser(updatedAccount);
-                  try {
-                    localStorage.setItem('thiboost_phone_user_session', JSON.stringify(updatedAccount));
-                  } catch (e) {}
-                }
-              });
-              return;
+        // Verify server session (cookie or per-tab token) before restoring local profile cache
+        let parsedSaved: UserAccount | null = null;
+        try {
+          const savedPhoneSession = localStorage.getItem('thiboost_phone_user_session');
+          if (savedPhoneSession) {
+            const candidate = JSON.parse(savedPhoneSession);
+            if (candidate && candidate.uid) {
+              parsedSaved = candidate;
             }
-          } catch (e) {}
-        }
+          }
+        } catch {}
 
-        // 2. Synchronisation automatique depuis le navigateur vers l'app mobile via cookie serveur
-        checkServerSession().then((serverAccount) => {
+        try {
+          const { account: serverAccount, networkError } = await checkServerSessionStatus();
           if (serverAccount && serverAccount.uid) {
-            setCurrentUser(serverAccount);
-            setBalanceUSD(serverAccount.walletBalanceUSD || 0);
+            const mergedAccount: UserAccount = parsedSaved && parsedSaved.uid === serverAccount.uid
+              ? { ...parsedSaved, ...serverAccount }
+              : serverAccount;
+            // Trust authoritative role from /api/auth/session directly (never downgrade via flaky mobile check)
+            const authoritativeRole: 'user' | 'admin' | 'sub_admin' =
+              serverAccount.role === 'admin' && isSuperAdminIdentity(serverAccount)
+                ? 'admin'
+                : serverAccount.role === 'sub_admin'
+                ? 'sub_admin'
+                : await resolveEffectiveUserRole(mergedAccount);
+            const verifiedAccount: UserAccount = { ...mergedAccount, role: authoritativeRole };
+
+            setCurrentUser(verifiedAccount);
+            setBalanceUSD(Number(verifiedAccount.walletBalanceUSD || 0));
             setAuthHydrated(true);
             try {
-              localStorage.setItem('thiboost_phone_user_session', JSON.stringify(serverAccount));
-            } catch (e) {}
+              localStorage.setItem('thiboost_phone_user_session', JSON.stringify(verifiedAccount));
+            } catch {}
             return;
           }
-          setCurrentUser(null);
-          setOrders([]);
-          setTransactions([]);
-          setBalanceUSD(0);
-          setAuthHydrated(true);
-        }).catch(() => {
-          setCurrentUser(null);
-          setOrders([]);
-          setTransactions([]);
-          setBalanceUSD(0);
-          setAuthHydrated(true);
-        });
+
+          // Keep permanent admin session intact during temporary network/server errors
+          const savedIsAdmin = Boolean(
+            parsedSaved &&
+            (isSuperAdminAccount(parsedSaved) || parsedSaved.role === 'admin' || parsedSaved.role === 'sub_admin')
+          );
+          if (networkError && savedIsAdmin && parsedSaved && getInMemorySessionToken()) {
+            setCurrentUser(parsedSaved);
+            setBalanceUSD(Number(parsedSaved.walletBalanceUSD || 0));
+            setAuthHydrated(true);
+            return;
+          }
+        } catch {}
+
+        // If local cache existed without a valid server session, remember identifier and prompt clean re-login
+        if (parsedSaved) {
+          try {
+            const rememberedId = parsedSaved.phoneNumber || parsedSaved.email || '';
+            if (rememberedId) {
+              localStorage.setItem('thiboost_last_login_identifier', rememberedId);
+            }
+            localStorage.removeItem('thiboost_phone_user_session');
+          } catch {}
+          if (getInMemorySessionToken()) {
+            clearInMemoryAuthTokens();
+          }
+          setAuthModalMode('signin');
+        }
+
+        setCurrentUser(null);
+        setOrders([]);
+        setTransactions([]);
+        setBalanceUSD(0);
+        setAuthHydrated(true);
       }
     });
 
     const handlePhoneLoginEvent = (e: any) => {
       if (e.detail) {
         const account = e.detail;
-        setCurrentUser(account);
-        setBalanceUSD(account.walletBalanceUSD || 0);
-        resolveEffectiveUserRole(account).then((effectiveRole) => {
-          if (effectiveRole !== account.role) {
-            const updatedAccount = { ...account, role: effectiveRole };
-            setCurrentUser(updatedAccount);
+        setCurrentUser((prev) => {
+          if (prev && prev.uid && account.uid && prev.uid.toLowerCase() !== account.uid.toLowerCase()) {
+            setOrders([]);
+            setTransactions([]);
+            setTickets([]);
+            prevOrdersStatusRef.current = {};
+            prevBalanceUSDRef.current = null;
             try {
-              localStorage.setItem('thiboost_phone_user_session', JSON.stringify(updatedAccount));
-            } catch (err) {}
+              sessionStorage.removeItem('thiboost_admin_active_tab');
+              localStorage.removeItem('thiboost_admin_active_tab');
+            } catch {}
           }
+          return account;
         });
+        setBalanceUSD(account.walletBalanceUSD || 0);
+        // Only run background role check for non-privileged accounts (never downgrade a verified admin/sub_admin on login)
+        if (account.role !== 'admin' && account.role !== 'sub_admin') {
+          resolveEffectiveUserRole(account).then((effectiveRole) => {
+            if (effectiveRole !== account.role) {
+              const updatedAccount = { ...account, role: effectiveRole };
+              setCurrentUser((prev) =>
+                prev && prev.uid === account.uid ? updatedAccount : prev
+              );
+              try {
+                localStorage.setItem('thiboost_phone_user_session', JSON.stringify(updatedAccount));
+              } catch (err) {}
+            }
+          });
+        }
       }
     };
     window.addEventListener('thiboost_phone_login', handlePhoneLoginEvent);
@@ -701,8 +781,21 @@ export default function App() {
         authChannel = new BroadcastChannel('thiboost_device_auth_channel');
         authChannel.onmessage = (event) => {
           if (event.data?.type === 'THIBOOST_AUTH_SYNC' && event.data?.account) {
-            setCurrentUser(event.data.account);
-            setBalanceUSD(event.data.account.walletBalanceUSD || 0);
+            const incoming = event.data.account as UserAccount;
+            setCurrentUser((prev) => {
+              // Never let a background/secondary tab overwrite an active admin/sub_admin session with a regular user account
+              const prevIsAdmin = Boolean(
+                prev && (isSuperAdminAccount(prev) || prev.role === 'sub_admin')
+              );
+              const incomingIsAdmin = Boolean(
+                incoming && (isSuperAdminAccount(incoming) || incoming.role === 'sub_admin')
+              );
+              if (prevIsAdmin && !incomingIsAdmin) {
+                return prev;
+              }
+              setBalanceUSD(incoming.walletBalanceUSD || 0);
+              return incoming;
+            });
           }
         };
       }
@@ -778,12 +871,11 @@ export default function App() {
           }
           setCurrentUser((prev) => {
             if (!prev) return prev;
-            const isSuperAdmin = Boolean(
-              prev.email?.toLowerCase() === 'paulgoliath79@gmail.com'
-            );
+            const isSuperAdmin = isSuperAdminIdentity(prev) && prev.role === 'admin';
+            // Never let a stale/missing Firestore doc role field downgrade an active admin or sub_admin session
             const nextRole: 'user' | 'admin' | 'sub_admin' = isSuperAdmin
               ? 'admin'
-              : data.role === 'sub_admin'
+              : data.role === 'sub_admin' || prev.role === 'sub_admin'
               ? 'sub_admin'
               : 'user';
             const updated: UserAccount = {
@@ -849,14 +941,10 @@ export default function App() {
                   phoneData.walletBalanceUSD !== undefined
                     ? phoneData.walletBalanceUSD
                     : prev.walletBalanceUSD;
-                const isSuperAdmin = Boolean(
-                  prev.email?.toLowerCase() === 'paulgoliath79@gmail.com'
-                );
+                const isSuperAdmin = isSuperAdminIdentity(prev) && prev.role === 'admin';
                 const nextPhoneRole: 'user' | 'admin' | 'sub_admin' = isSuperAdmin
                   ? 'admin'
-                  : phoneData.role === 'sub_admin'
-                  ? 'sub_admin'
-                  : prev.role === 'sub_admin'
+                  : phoneData.role === 'sub_admin' || prev.role === 'sub_admin'
                   ? 'sub_admin'
                   : 'user';
                 const updated: UserAccount = {
@@ -880,27 +968,29 @@ export default function App() {
       }
     }
 
-    // Periodically verify effective sub-admin role with server & Firestore so live promotions take effect immediately
-    const roleSyncInterval = setInterval(() => {
-      resolveEffectiveUserRole({
-        uid: currentUser.uid,
-        email: currentUser.email,
-        phoneNumber: currentUser.phoneNumber,
-        role: currentUser.role,
-      }).then((effectiveRole) => {
-        setCurrentUser((prev) => {
-          if (!prev || prev.role === effectiveRole) return prev;
-          const updated = { ...prev, role: effectiveRole };
-          try {
-            const saved = localStorage.getItem('thiboost_phone_user_session');
-            if (saved) {
-              localStorage.setItem('thiboost_phone_user_session', JSON.stringify(updated));
-            }
-          } catch (e) {}
-          return updated;
-        });
-      });
-    }, 6000);
+    // Periodically verify effective sub-admin role with server & Firestore (skip immutable Super Admin session)
+    const roleSyncInterval = isSuperAdminAccount(currentUser)
+      ? null
+      : setInterval(() => {
+          resolveEffectiveUserRole({
+            uid: currentUser.uid,
+            email: currentUser.email,
+            phoneNumber: currentUser.phoneNumber,
+            role: currentUser.role,
+          }).then((effectiveRole) => {
+            setCurrentUser((prev) => {
+              if (!prev || prev.role === effectiveRole) return prev;
+              const updated = { ...prev, role: effectiveRole };
+              try {
+                const saved = localStorage.getItem('thiboost_phone_user_session');
+                if (saved) {
+                  localStorage.setItem('thiboost_phone_user_session', JSON.stringify(updated));
+                }
+              } catch (e) {}
+              return updated;
+            });
+          });
+        }, 6000);
 
     // Listen to user orders in Firestore (with local-first preservation)
     let unsubOrders = () => {};
@@ -966,10 +1056,12 @@ export default function App() {
     };
   }, [currentUser?.uid, currentUser?.phoneNumber]);
 
+  const hasLoadedServicesRef = useRef(false);
+
   // Fetch initial data from server
   const fetchAllData = useCallback(async (isSilent = false) => {
-    // Only show skeleton/loading if we don't already have services loaded
-    if (!isSilent && services.length === 0) {
+    // Only show skeleton/loading if we haven't fetched live services yet
+    if (!isSilent && !hasLoadedServicesRef.current) {
       setIsLoadingServices(true);
     }
     try {
@@ -985,7 +1077,10 @@ export default function App() {
 
       if (srvRes?.ok) {
         const srvData = await srvRes.json();
-        if (srvData.services) setServices(srvData.services);
+        if (srvData.services) {
+          setServices(srvData.services);
+          hasLoadedServicesRef.current = true;
+        }
       }
 
       if (ordRes?.ok) {
@@ -1018,12 +1113,12 @@ export default function App() {
       }
 
       if (tckRes?.ok) {
-        const tckData = await tckRes.json();
+        const tckData = await tckRes.json().catch(() => ({}));
         if (tckData.tickets) setTickets(tckData.tickets);
       }
 
       if (abRes?.ok) {
-        const abData = await abRes.json();
+        const abData = await abRes.json().catch(() => ({}));
         if (abData.success) {
           setProviderStatus(abData.status || abData);
         }
@@ -1033,7 +1128,7 @@ export default function App() {
     } finally {
       setIsLoadingServices(false);
     }
-  }, [currentUser, orders.length, services.length]);
+  }, [currentUser?.uid]);
 
   useEffect(() => {
     fetchAllData();
@@ -1052,8 +1147,8 @@ export default function App() {
     setSyncingProvider(true);
     try {
       const res = await authFetch('/api/amarboost/sync-services', { method: 'POST' });
-      const data = await res.json();
-      if (data.success && data.services) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && data.services) {
         setServices(data.services);
         fetchAllData();
       }
@@ -1108,22 +1203,28 @@ export default function App() {
   }, [orders, pushNotification]);
 
     // Handlers
-  const handleOrderCreated = async (newOrder: SMMOrder, newBalanceUSD: number) => {
-    // 1. Immediately preserve order in user's local storage (so it stays permanently on their device)
+  const handleOrderCreated = async (newOrderOrList: SMMOrder | SMMOrder[], newBalanceUSD: number) => {
+    const createdOrders = Array.isArray(newOrderOrList) ? newOrderOrList : [newOrderOrList];
+    if (createdOrders.length === 0) return;
+
+    // 1. Immediately preserve all orders in user's local storage
     const userUid = currentUser?.uid;
     const currentLocals = getUserLocalOrders(userUid);
-    const updatedOrders = [newOrder, ...currentLocals.filter((o) => o.id !== newOrder.id)];
+    const createdIds = new Set(createdOrders.map((o) => o.id));
+    const updatedOrders = [...createdOrders, ...currentLocals.filter((o) => !createdIds.has(o.id))];
     saveUserLocalOrders(userUid, updatedOrders);
     setOrders(updatedOrders);
     setBalanceUSD(newBalanceUSD);
 
+    const primaryOrder = createdOrders[0];
+    const totalChargeUSD = createdOrders.reduce((sum, o) => sum + Number(o.chargeUSD || 0), 0);
+
     // Calculate ThiboosT Loyalty Points earned
     const currentSpent = currentUser?.totalSpentUSD ?? 0;
     const currentPts = currentUser?.loyaltyPoints ?? 0;
-    const currentRedeemed = currentUser?.pointsRedeemedUSD ?? 0;
     const tierMultiplier = currentSpent >= 250 ? 20 : currentSpent >= 100 ? 15 : currentSpent >= 25 ? 12 : 10;
-    const earnedPoints = newOrder.chargeUSD > 0 ? Math.max(1, Math.round(newOrder.chargeUSD * tierMultiplier)) : 0;
-    const newTotalSpent = Number((currentSpent + newOrder.chargeUSD).toFixed(2));
+    const earnedPoints = totalChargeUSD > 0 ? Math.max(1, Math.round(totalChargeUSD * tierMultiplier)) : 0;
+    const newTotalSpent = Number((currentSpent + totalChargeUSD).toFixed(2));
     const newLoyaltyPoints = currentPts + earnedPoints;
 
     const newTier: 'Bronze' | 'Silver' | 'Gold' | 'Diamond' = newTotalSpent >= 250
@@ -1134,36 +1235,41 @@ export default function App() {
       ? 'Silver'
       : 'Bronze';
 
-    // If this is a free trial order or standard order, give instant confirmation notification
-    if (newOrder.chargeUSD === 0) {
+    if (totalChargeUSD === 0) {
       pushNotification({
         type: 'trial_activated',
         title: '10 Followers Facebook Offerts ! 🎁',
-        message: `Votre commande de bonus #${newOrder.id} (10 Followers Facebook) a été envoyée vers nos serveurs haute vitesse.`,
+        message: `Votre commande de bonus #${primaryOrder.id} (10 Followers Facebook) a été envoyée vers nos serveurs haute vitesse.`,
         platform: 'facebook',
-        serviceName: newOrder.serviceName,
-        orderId: newOrder.id,
+        serviceName: primaryOrder.serviceName,
+        orderId: primaryOrder.id,
       });
     } else if (earnedPoints > 0) {
       pushNotification({
         type: 'referral_bonus',
         title: `+${earnedPoints} ThiboosT Points Gagnés ! ⭐`,
-        message: `Votre commande #${newOrder.id} vous rapporte ${earnedPoints} ThiboosT Points, échangeables contre du solde portefeuille !`,
-        amountUSD: newOrder.chargeUSD,
+        message:
+          createdOrders.length > 1
+            ? `Votre lot de ${createdOrders.length} commandes vous rapporte ${earnedPoints} ThiboosT Points !`
+            : `Votre commande #${primaryOrder.id} vous rapporte ${earnedPoints} ThiboosT Points, échangeables contre du solde portefeuille !`,
+        amountUSD: totalChargeUSD,
         currency: currency,
       });
     }
 
-    // Update user profile balance and loyalty in Firestore (without leaving orders clutter in central DB)
+    // Update user profile balance and loyalty in Firestore
     if (currentUser?.uid) {
       try {
         const newEvent = earnedPoints > 0 ? {
           id: `earn-${Date.now()}`,
           type: 'earned' as const,
           points: earnedPoints,
-          amountUSD: newOrder.chargeUSD,
+          amountUSD: totalChargeUSD,
           date: new Date().toISOString(),
-          description: `Points gagnés sur commande #${newOrder.id} (${newOrder.serviceName})`,
+          description:
+            createdOrders.length > 1
+              ? `Points gagnés sur lot de ${createdOrders.length} commandes`
+              : `Points gagnés sur commande #${primaryOrder.id} (${primaryOrder.serviceName})`,
         } : null;
 
         const updatedHistory = newEvent
@@ -1216,7 +1322,7 @@ export default function App() {
           localStorage.setItem('thiboost_phone_user_session', JSON.stringify(updatedAccount));
         } catch (e) {}
       } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, 'orders');
+        console.warn('Firestore user profile sync notice on order:', err);
       }
     }
 
@@ -1467,7 +1573,11 @@ export default function App() {
     }
   };
 
-  const handleDepositSuccess = async (newBalanceUSD: number, txn: WalletTransaction) => {
+  const handleDepositSuccess = async (
+    newBalanceUSD: number,
+    txn: WalletTransaction,
+    options?: { suppressToast?: boolean }
+  ) => {
     try {
       if (typeof newBalanceUSD === 'number' && !isNaN(newBalanceUSD) && newBalanceUSD >= 0) {
         if (txn.status === 'Completed') {
@@ -1484,7 +1594,7 @@ export default function App() {
       setTransactions(updatedLocals);
 
       // Only trigger celebratory notification if deposit is immediately completed
-      if (txn.status === 'Completed') {
+      if (txn.status === 'Completed' && !options?.suppressToast) {
         pushNotification({
           type: 'deposit_success',
           title: 'Recharge Portefeuille Validée ! 💰',
@@ -1510,6 +1620,36 @@ export default function App() {
           if (txn.status === 'Completed') {
             const userRef = doc(db, 'users', currentUser.uid);
             await setDoc(userRef, { walletBalanceUSD: newBalanceUSD }, { merge: true });
+
+            // Keep phone_accounts & local session in parity for phone-authenticated users
+            const cleanPhoneDigits = (currentUser.phoneNumber || currentUser.uid)
+              .replace(/^phone_/i, '')
+              .replace(/\D/g, '');
+            if (cleanPhoneDigits && cleanPhoneDigits.length >= 8) {
+              try {
+                await setDoc(
+                  doc(db, 'phone_accounts', cleanPhoneDigits),
+                  { walletBalanceUSD: newBalanceUSD },
+                  { merge: true }
+                );
+              } catch (phoneErr) {
+                console.warn('phone_accounts deposit sync notice:', phoneErr);
+              }
+            }
+
+            setCurrentUser((prev) => {
+              if (!prev) return prev;
+              const updatedAccount: UserAccount = {
+                ...prev,
+                walletBalanceUSD: newBalanceUSD,
+              };
+              try {
+                localStorage.setItem('thiboost_phone_user_session', JSON.stringify(updatedAccount));
+              } catch {
+                // ignore storage error
+              }
+              return updatedAccount;
+            });
           }
         } catch (err) {
           console.warn('Firestore transaction sync notice:', err);
@@ -1522,7 +1662,7 @@ export default function App() {
 
   // Auto-verify & auto-credit ONLY after genuine payment platform redirection & server-side confirmation
   useEffect(() => {
-    if (!currentUser?.uid) return;
+    if (!authHydrated || !currentUser?.uid) return;
     try {
       const params = new URLSearchParams(window.location.search);
       const paymentCancelled = params.get('payment_cancelled') === '1';
@@ -1548,28 +1688,38 @@ export default function App() {
 
       if (!checkoutIdParam) return;
 
-      let effectiveSig = sigParam;
-      if (!effectiveSig) {
-        try {
-          const savedRaw =
-            sessionStorage.getItem('thiboost_active_auto_checkout') ||
-            localStorage.getItem('thiboost_active_auto_checkout');
-          if (savedRaw) {
-            const parsed = JSON.parse(savedRaw);
-            if (parsed?.checkoutId === checkoutIdParam && parsed?.sig) {
-              effectiveSig = String(parsed.sig);
-            }
+      let savedCheckoutObj: Record<string, any> | null = null;
+      try {
+        const savedRaw =
+          sessionStorage.getItem('thiboost_active_auto_checkout') ||
+          localStorage.getItem('thiboost_active_auto_checkout');
+        if (savedRaw) {
+          const parsed = JSON.parse(savedRaw);
+          if (parsed?.checkoutId === checkoutIdParam) {
+            savedCheckoutObj = parsed;
           }
-        } catch {
-          // ignore
         }
+      } catch {
+        // ignore
       }
-      if (!effectiveSig) return;
+
+      const effectiveSig = sigParam || (savedCheckoutObj?.sig ? String(savedCheckoutObj.sig) : '');
+      if (!effectiveSig) {
+        pushNotification({
+          type: 'info',
+          title: 'Vérification impossible',
+          message: 'Signature de session manquante. Revenez sur l’onglet Recharger pour vérifier votre paiement.',
+        });
+        setActiveTab('wallet');
+        window.history.replaceState({}, document.title, window.location.pathname);
+        return;
+      }
 
       const guardKey = `thiboost_autopay_verified_${checkoutIdParam}`;
       if (sessionStorage.getItem(guardKey)) return;
       sessionStorage.setItem(guardKey, '1');
 
+      const providerParam = (params.get('payment_provider') || savedCheckoutObj?.provider || 'saspay').trim();
       const sessionId = (params.get('session_id') || '').trim() || undefined;
       const transactionId = (params.get('transaction_id') || '').trim() || undefined;
       const reference =
@@ -1599,22 +1749,79 @@ export default function App() {
           const data = await verifyRes.json().catch(() => null);
           if (verifyRes.ok && data?.success && data?.credited && data?.transaction) {
             const baseBal = prevBalanceUSDRef.current !== null ? prevBalanceUSDRef.current : balanceUSD;
-            const nextBal = Number((baseBal + Number(data.amountUSD || data.transaction.amountUSD || 0)).toFixed(2));
+            const nextBal =
+              typeof data.newBalanceUSD === 'number' && Number.isFinite(data.newBalanceUSD)
+                ? Number(data.newBalanceUSD.toFixed(4))
+                : data.alreadyCredited
+                ? baseBal
+                : Number((baseBal + Number(data.amountUSD || data.transaction.amountUSD || 0)).toFixed(4));
             try {
               sessionStorage.removeItem('thiboost_active_auto_checkout');
               localStorage.removeItem('thiboost_active_auto_checkout');
             } catch {
               // ignore
             }
-            await handleDepositSuccess(nextBal, data.transaction);
+            prevBalanceUSDRef.current = nextBal;
+            await handleDepositSuccess(nextBal, data.transaction, {
+              suppressToast: Boolean(data.alreadyCredited),
+            });
+            if (data.alreadyCredited) {
+              pushNotification({
+                type: 'info',
+                title: 'Paiement déjà crédité',
+                message: `Votre recharge de ${formatCurrency(data.transaction.amountUSD, currency)} est déjà prise en compte sur votre solde.`,
+                amountUSD: data.transaction.amountUSD,
+                currency,
+                txId: data.transaction.id,
+              });
+            }
+            setActiveTab('wallet');
+          } else if (verifyRes.ok && data?.success && !data?.credited) {
+            // Keep checkout session active so AddFundsTab continues automatic polling until confirmed
+            sessionStorage.removeItem(guardKey);
+            if (savedCheckoutObj) {
+              try {
+                const updatedSaved = JSON.stringify({
+                  ...savedCheckoutObj,
+                  checkoutId: checkoutIdParam,
+                  provider: savedCheckoutObj.provider || providerParam,
+                  sig: effectiveSig,
+                  redirectLaunched: true,
+                });
+                sessionStorage.setItem('thiboost_active_auto_checkout', updatedSaved);
+                localStorage.setItem('thiboost_active_auto_checkout', updatedSaved);
+              } catch {
+                // ignore
+              }
+            }
+            pushNotification({
+              type: 'info',
+              title: 'Vérification du paiement en cours',
+              message:
+                data?.message ||
+                'Votre paiement est en attente de confirmation par la passerelle. Votre solde sera crédité automatiquement dès validation.',
+            });
             setActiveTab('wallet');
           } else {
             sessionStorage.removeItem(guardKey);
+            pushNotification({
+              type: 'info',
+              title: 'Paiement non confirmé',
+              message:
+                data?.error ||
+                'La vérification sécurisée du paiement a échoué. Si vous avez été débité, cliquez sur « Vérifier mon paiement » dans l’onglet Recharger.',
+            });
             setActiveTab('wallet');
           }
         } catch (err) {
           sessionStorage.removeItem(guardKey);
           console.warn('[AutoPay Return Callback Notice]:', err);
+          pushNotification({
+            type: 'info',
+            title: 'Vérification interrompue',
+            message: 'Impossible de contacter le serveur de vérification pour le moment. Réessayez depuis l’onglet Recharger.',
+          });
+          setActiveTab('wallet');
         } finally {
           window.history.replaceState({}, document.title, window.location.pathname);
         }
@@ -1625,7 +1832,7 @@ export default function App() {
       console.warn('AutoPay callback URL parse notice:', e);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentUser?.uid]);
+  }, [authHydrated, currentUser?.uid]);
 
   const handleSelectServiceFromCatalog = (serviceId: number) => {
     setPreSelectedServiceId(serviceId);
@@ -1702,6 +1909,41 @@ export default function App() {
     if (document.body) document.body.scrollTop = 0;
   }, []);
 
+  const handleOpenDeposit = useCallback(
+    (missingAmountUSD?: number, reasonLabel?: string) => {
+      if (typeof missingAmountUSD === 'number' && Number.isFinite(missingAmountUSD) && missingAmountUSD > 0) {
+        const rawFCFA = Math.ceil(missingAmountUSD * 600);
+        const roundedFCFA = Math.max(200, Math.ceil(rawFCFA / 50) * 50);
+        setDepositPrefillFCFA(roundedFCFA);
+        setDepositContextNote(
+          reasonLabel ||
+            `Montant suggéré (${roundedFCFA.toLocaleString('fr-FR')} FCFA) pour couvrir ce qu'il manque à votre commande.`
+        );
+      } else {
+        setDepositPrefillFCFA(null);
+        setDepositContextNote(null);
+      }
+      handleTabChange('wallet');
+    },
+    [handleTabChange]
+  );
+
+  const handleReorderFromHistory = useCallback(
+    (order: SMMOrder) => {
+      setPreSelectedServiceId(order.serviceId);
+      setCatalogSelectionTimestamp(Date.now());
+      setReorderRequest({
+        serviceId: order.serviceId,
+        link: order.link,
+        quantity: order.quantity,
+        comments: order.comments,
+        timestamp: Date.now(),
+      });
+      handleTabChange('new-order');
+    },
+    [handleTabChange]
+  );
+
   const handleOpenAuthModal = useCallback(
     (mode: 'signin' | 'signup' = 'signin', targetTab?: string) => {
       setAuthModalMode(mode);
@@ -1722,17 +1964,26 @@ export default function App() {
     try {
       localStorage.removeItem('thiboost_phone_user_session');
       localStorage.removeItem('thiboost_current_phone_user');
+      localStorage.removeItem('thiboost_active_auto_checkout');
+      localStorage.removeItem('thiboost_admin_active_tab');
+      localStorage.removeItem('thiboost_admin_session_token');
       sessionStorage.removeItem('thiboost_admin_active_tab');
+      prevBalanceUSDRef.current = null;
       await authFetch('/api/auth/clear-session', { method: 'POST' }).catch(() => {});
       clearInMemoryAuthTokens();
       await signOut(auth);
       setCurrentUser(null);
       setOrders([]);
       setTransactions([]);
+      setTickets([]);
+      prevOrdersStatusRef.current = {};
+      setDepositPrefillFCFA(null);
+      setDepositContextNote(null);
+      setReorderRequest(null);
       setBalanceUSD(0);
       setAuthModalMode('signin');
       setIsAuthModalOpen(true);
-      handleTabChange('landing');
+      handleTabChange('new-order');
     } catch (e) {
       console.error('Sign out error:', e);
     }
@@ -1793,7 +2044,7 @@ export default function App() {
           lang={lang}
           onLangChange={setLang}
           onOpenTranslationModal={() => setIsTranslationModalOpen(true)}
-          onOpenDeposit={() => handleTabChange('wallet')}
+          onOpenDeposit={() => handleOpenDeposit()}
           activeTab={activeTab}
           onTabChange={handleTabChange}
           providerStatus={providerStatus}
@@ -1849,24 +2100,6 @@ export default function App() {
           />
         ) : (
           <>
-            {isAdmin && activeTab !== 'admin' && (
-              <div className="mb-4 bg-gradient-to-r from-purple-900 via-indigo-950 to-purple-900 text-white px-4 py-2.5 rounded-2xl flex flex-col sm:flex-row items-center justify-between gap-2 border border-purple-700/60 shadow-sm text-xs">
-                <div className="flex items-center gap-2">
-                  <IconAdminVault className="w-4 h-4 text-purple-300 shrink-0" />
-                  <span>
-                    <strong>Session Administrateur active</strong> — Mode Aperçu / Test Client (Onglet : <code className="bg-purple-800/80 px-1.5 py-0.5 rounded font-mono">{activeTab}</code>)
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => handleTabChange('admin')}
-                  className="px-3 py-1 bg-purple-600 hover:bg-purple-500 text-white font-bold rounded-xl text-xs transition cursor-pointer flex items-center gap-1.5 shrink-0 shadow-xs"
-                >
-                  <span>Revenir à l'AdminDashboard</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
             {activeTab === 'landing' && (
               <LandingPageTab
                 currency={currency}
@@ -1898,9 +2131,11 @@ export default function App() {
                 balanceUSD={balanceUSD}
                 currency={currency}
                 onOrderCreated={handleOrderCreated}
-                onOpenDeposit={() => handleTabChange('wallet')}
+                onOpenDeposit={handleOpenDeposit}
                 preSelectedServiceId={preSelectedServiceId}
                 catalogSelectionTimestamp={catalogSelectionTimestamp}
+                reorderRequest={reorderRequest}
+                onConsumeReorderRequest={() => setReorderRequest(null)}
                 currentUser={currentUser}
                 onRequireAuth={() => handleOpenAuthModal('signup', 'new-order')}
                 vipStatus={vipStatus}
@@ -1913,6 +2148,8 @@ export default function App() {
                 currency={currency}
                 onRefillRequested={handleRefillRequested}
                 onRefreshOrders={fetchAllData}
+                onReorder={handleReorderFromHistory}
+                onStartNewOrder={() => handleTabChange('new-order')}
                 currentUser={currentUser}
               />
             )}
@@ -1923,7 +2160,7 @@ export default function App() {
                 currency={currency}
                 onSelectServiceToOrder={handleSelectServiceFromCatalog}
                 vipStatus={vipStatus}
-                onOpenDeposit={() => handleTabChange('wallet')}
+                onOpenDeposit={() => handleOpenDeposit()}
                 isLoading={isLoadingServices}
                 isAdmin={isAdmin}
               />
@@ -1936,7 +2173,9 @@ export default function App() {
                 currentUser={currentUser}
                 vipStatus={vipStatus}
                 onRequireAuth={() => handleOpenAuthModal('signup', 'telecom-shop')}
-                onOpenDeposit={() => handleTabChange('wallet')}
+                onOpenDeposit={(missingUSD) =>
+                  handleOpenDeposit(missingUSD, 'Montant suggéré pour finaliser votre achat Numéro / Email.')
+                }
                 onPurchaseCompleted={handleTelecomPurchaseCompleted}
               />
             )}
@@ -1947,7 +2186,9 @@ export default function App() {
                 currency={currency}
                 currentUser={currentUser}
                 onRequireAuth={() => handleOpenAuthModal('signup', 'virtual-cards')}
-                onOpenDeposit={() => handleTabChange('wallet')}
+                onOpenDeposit={(missingUSD) =>
+                  handleOpenDeposit(missingUSD, 'Montant suggéré pour votre carte Visa virtuelle.')
+                }
                 onWalletMutation={(newBal, txn) => {
                   handleDepositSuccess(newBal, txn);
                 }}
@@ -1964,6 +2205,12 @@ export default function App() {
                 onGoToNewOrder={() => handleTabChange('new-order')}
                 currentUser={currentUser}
                 onRequireAuth={() => handleOpenAuthModal('signup', 'wallet')}
+                prefillAmountFCFA={depositPrefillFCFA}
+                prefillReason={depositContextNote}
+                onClearPrefill={() => {
+                  setDepositPrefillFCFA(null);
+                  setDepositContextNote(null);
+                }}
               />
             )}
 
@@ -1972,7 +2219,7 @@ export default function App() {
                 currentUser={currentUser}
                 currency={currency}
                 onOpenAuth={() => handleOpenAuthModal('signup', 'loyalty')}
-                onOpenDeposit={() => handleTabChange('wallet')}
+                onOpenDeposit={() => handleOpenDeposit()}
                 onGoToNewOrder={() => handleTabChange('new-order')}
                 onConvertPoints={handleConvertLoyaltyPoints}
               />
@@ -1983,7 +2230,8 @@ export default function App() {
                 currentUser={currentUser}
                 currency={currency}
                 onOpenAuth={() => handleOpenAuthModal('signup', 'referral')}
-                onOpenDeposit={() => handleTabChange('wallet')}
+                onOpenDeposit={() => handleOpenDeposit()}
+                onWalletConverted={(newBalance, txn) => handleDepositSuccess(newBalance, txn)}
               />
             )}
 
@@ -2167,28 +2415,34 @@ export default function App() {
         }
         onClose={() => setIsAuthModalOpen(false)}
         onPhoneAuthSuccess={(account) => {
+          setOrders([]);
+          setTransactions([]);
+          setTickets([]);
+          prevOrdersStatusRef.current = {};
+          prevBalanceUSDRef.current = null;
           setCurrentUser(account);
           setBalanceUSD(account.walletBalanceUSD || 0);
           setIsAuthModalOpen(false);
           if (
-            account.role === 'admin' ||
-            account.role === 'sub_admin' ||
-            account.email?.toLowerCase() === 'paulgoliath79@gmail.com'
+            isSuperAdminAccount(account) ||
+            account.role === 'sub_admin'
           ) {
             handleTabChange('admin');
             return;
           }
-          const destTab = pendingAuthTab || (activeTab === 'landing' ? 'new-order' : activeTab);
+          try {
+            sessionStorage.removeItem('thiboost_admin_active_tab');
+            localStorage.removeItem('thiboost_admin_active_tab');
+          } catch {}
+          const destTab =
+            pendingAuthTab && pendingAuthTab !== 'admin'
+              ? pendingAuthTab
+              : activeTab === 'landing' || activeTab === 'admin'
+              ? 'new-order'
+              : activeTab;
           handleTabChange(destTab);
         }}
-        onAuthSuccessNavigate={() => {
-          if (isAdmin) {
-            handleTabChange('admin');
-            return;
-          }
-          const destTab = pendingAuthTab || (activeTab === 'landing' ? 'new-order' : activeTab);
-          handleTabChange(destTab);
-        }}
+        onAuthSuccessNavigate={() => {}}
       />
 
       {/* Official Android APK Download & Installation Modal */}
@@ -2215,86 +2469,103 @@ export default function App() {
         }}
       />
 
-      {/* Mobile & Tablet Bottom Quick Navigation Dock - Includes large circular Recharge CTA in the center */}
+      {/* Mobile & Tablet Bottom Navigation Dock - 5 balanced slots with elevated circular Recharge CTA */}
       {activeTab !== 'landing' && (
         <nav
           id="mobile-bottom-nav"
-          className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 px-1.5 sm:px-4 pt-1.5 pb-1.5 safe-area-bottom flex items-end justify-around shadow-lg"
+          aria-label="Navigation mobile principale"
+          className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-950/95 backdrop-blur-xl border-t border-slate-200/80 dark:border-slate-800/80 shadow-[0_-8px_28px_rgba(15,23,42,0.08)] dark:shadow-[0_-8px_28px_rgba(0,0,0,0.45)] pb-[env(safe-area-inset-bottom,0px)]"
         >
-          {[
-            ...(isAdmin
-              ? [{ id: 'admin', label: 'Admin', icon: IconAdminVault, highlight: true, isRechargeCircle: false }]
-              : []),
-            { id: 'new-order', label: 'Commander', icon: IconQuickOrder, highlight: false, isRechargeCircle: false },
-            { id: 'services', label: 'Catalogue', icon: IconCatalogGrid, highlight: false, isRechargeCircle: false },
-            { id: 'wallet', label: 'Recharger', icon: IconDepositPlus, highlight: false, isRechargeCircle: true },
-            { id: 'telecom-shop', label: 'Num & Email', icon: IconSimMailVault, highlight: false, isRechargeCircle: false },
-            { id: 'virtual-cards', label: 'Cartes', icon: IconBankCard, highlight: false, isRechargeCircle: false },
-          ].map((item) => {
-            const Icon = item.icon;
-            const isActive = activeTab === item.id;
+          <div className="max-w-lg mx-auto grid grid-cols-5 items-end h-[64px] px-1.5">
+            {(isAdmin
+              ? [
+                  { id: 'admin', label: 'Admin', icon: ShieldCheck, isRechargeCircle: false },
+                  { id: 'new-order', label: 'Commander', icon: Zap, isRechargeCircle: false },
+                  { id: 'wallet', label: 'Recharger', icon: Plus, isRechargeCircle: true },
+                  { id: 'services', label: 'Catalogue', icon: LayoutGrid, isRechargeCircle: false },
+                  { id: 'orders', label: 'Commandes', icon: ClipboardList, isRechargeCircle: false },
+                ]
+              : [
+                  { id: 'new-order', label: 'Commander', icon: Zap, isRechargeCircle: false },
+                  { id: 'services', label: 'Catalogue', icon: LayoutGrid, isRechargeCircle: false },
+                  { id: 'wallet', label: 'Recharger', icon: Plus, isRechargeCircle: true },
+                  { id: 'orders', label: 'Commandes', icon: ClipboardList, isRechargeCircle: false },
+                  { id: 'telecom-shop', label: 'Num & Email', icon: Smartphone, isRechargeCircle: false },
+                ]
+            ).map((item) => {
+              const Icon = item.icon;
+              const isActive = activeTab === item.id;
 
-            if (item.isRechargeCircle) {
+              if (item.isRechargeCircle) {
+                return (
+                  <button
+                    key={item.id}
+                    id={`mobile-nav-${item.id}`}
+                    type="button"
+                    onClick={() => handleTabChange(item.id)}
+                    aria-label="Recharger mon compte"
+                    aria-current={isActive ? 'page' : undefined}
+                    className="relative flex flex-col items-center justify-end h-full pb-1.5 min-w-0 cursor-pointer select-none group"
+                  >
+                    <span
+                      className={`-mt-6 w-[54px] h-[54px] rounded-full flex items-center justify-center bg-[linear-gradient(135deg,var(--color-theme-primary,#2563eb),var(--color-theme-accent,#f97316))] text-white border-[4px] border-white dark:border-slate-950 shadow-[0_8px_22px_-2px_var(--color-theme-glow,rgba(37,99,235,0.45))] transition-all duration-200 group-active:scale-95 ${
+                        isActive
+                          ? 'ring-2 ring-[var(--color-theme-primary,#2563eb)] dark:ring-[var(--color-theme-dark-text,#60a5fa)] scale-[1.04]'
+                          : 'group-hover:scale-[1.03]'
+                      }`}
+                    >
+                      <Icon className="w-6 h-6 stroke-[2.75]" />
+                    </span>
+                    <span
+                      className={`text-[10.5px] leading-none mt-1 font-bold tracking-tight whitespace-nowrap transition-colors ${
+                        isActive
+                          ? 'text-[var(--color-theme-primary,#2563eb)] dark:text-[var(--color-theme-dark-text,#60a5fa)]'
+                          : 'text-slate-700 dark:text-slate-200'
+                      }`}
+                    >
+                      {item.label}
+                    </span>
+                  </button>
+                );
+              }
+
               return (
                 <button
                   key={item.id}
                   id={`mobile-nav-${item.id}`}
+                  type="button"
                   onClick={() => handleTabChange(item.id)}
-                  aria-label="Recharger mon compte"
-                  className="flex flex-col items-center justify-end flex-1 min-w-0 pb-0.5 transition-all cursor-pointer group"
+                  aria-current={isActive ? 'page' : undefined}
+                  className="relative flex flex-col items-center justify-center h-[58px] min-w-0 px-0.5 rounded-xl transition-colors duration-150 cursor-pointer select-none active:scale-95"
                 >
-                  <div
-                    className={`-mt-6 w-14 h-14 rounded-full flex items-center justify-center bg-gradient-to-br from-emerald-500 via-teal-500 to-indigo-600 text-white shadow-xl shadow-emerald-600/35 ring-4 ring-white dark:ring-slate-900 transition-transform active:scale-95 ${
-                      isActive ? 'scale-105 ring-emerald-400 dark:ring-emerald-500' : 'group-hover:scale-105'
+                  {isActive && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-0 w-7 h-[2.5px] rounded-full bg-indigo-600 dark:bg-amber-400"
+                    />
+                  )}
+                  <span
+                    className={`w-9 h-7 rounded-full flex items-center justify-center transition-colors ${
+                      isActive
+                        ? 'bg-indigo-50 dark:bg-indigo-500/15 text-indigo-600 dark:text-amber-400'
+                        : 'text-slate-500 dark:text-slate-400'
                     }`}
                   >
-                    <Icon className="w-7 h-7" />
-                  </div>
+                    <Icon className="w-[19px] h-[19px] stroke-[2]" />
+                  </span>
                   <span
-                    className={`text-[10px] sm:text-[11px] font-black tracking-tight leading-tight mt-1 truncate max-w-full ${
+                    className={`text-[10.5px] leading-none mt-1 whitespace-nowrap tracking-tight ${
                       isActive
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-slate-800 dark:text-slate-100'
+                        ? 'font-bold text-indigo-600 dark:text-amber-400'
+                        : 'font-medium text-slate-600 dark:text-slate-400'
                     }`}
                   >
                     {item.label}
                   </span>
                 </button>
               );
-            }
-
-            return (
-              <button
-                key={item.id}
-                id={`mobile-nav-${item.id}`}
-                onClick={() => handleTabChange(item.id)}
-                className={`flex flex-col items-center justify-center flex-1 min-w-0 min-h-[46px] px-1 py-1 rounded-xl transition-all cursor-pointer ${
-                  isActive
-                    ? 'text-indigo-600 dark:text-indigo-400 font-black'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                } ${
-                  item.highlight && !isActive
-                    ? 'text-amber-700 dark:text-amber-400 font-bold'
-                    : ''
-                }`}
-              >
-                <div
-                  className={`p-1 rounded-lg transition-transform ${
-                    isActive
-                      ? 'bg-slate-950 text-white border border-amber-400/60 scale-105 shadow-xs'
-                      : item.highlight
-                      ? 'bg-amber-50 dark:bg-amber-950/60 text-slate-900 dark:text-amber-300 border border-amber-300/40 dark:border-amber-700/40'
-                      : ''
-                  }`}
-                >
-                  <Icon className="w-5 h-5" />
-                </div>
-                <span className="text-[9px] sm:text-[11px] tracking-tight leading-tight mt-0.5 truncate max-w-full">
-                  {item.label}
-                </span>
-              </button>
-            );
-          })}
+            })}
+          </div>
         </nav>
       )}
 
@@ -2308,8 +2579,6 @@ export default function App() {
           onNavigateToTab={(tabId) => handleTabChange(tabId)}
           soundEnabled={soundEnabled}
           onToggleSound={() => setSoundEnabled(!soundEnabled)}
-          onTriggerDemoDeposit={handleTriggerDemoDeposit}
-          onTriggerDemoOrder={handleTriggerDemoOrder}
         />
       )}
 
@@ -2325,7 +2594,10 @@ export default function App() {
       />
 
       {/* Direct WhatsApp Support Floating Widget */}
-      <WhatsAppFloatingButton phoneNumber="237690376452" />
+      <WhatsAppFloatingButton
+        phoneNumber="237690376452"
+        onOpenTickets={() => handleTabChange('support')}
+      />
 
       {/* Interactive Guided Tour (React Joyride) */}
       <InteractiveTour
